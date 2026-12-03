@@ -1,0 +1,21 @@
+{
+  "name": "face-clockin",
+  "version": "1.0.0",
+  "description": "实人打卡：人脸活体 + GPS 电子围栏",
+  "main": "server.js",
+  "scripts": {
+    "start": "node server.js",
+    "test": "node test/e2e.js"
+  },
+  "license": "MIT",
+  "dependencies": {
+    "compression": "^1.7.5",
+    "express": "^4.22.3"
+  },
+  "devDependencies": {
+    "face-api.js": "^0.22.2"
+  },
+  "engines": {
+    "node": ">=18"
+  }
+}

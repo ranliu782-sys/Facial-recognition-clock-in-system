@@ -1,0 +1,33 @@
+# 实人打卡 · systemd 单元模板
+#
+# 这是手动部署时用的模板，deploy/install.sh 会自动生成并填入真实路径。
+# 手动使用：
+#   cp deploy/face-clockin.service /etc/systemd/system/face-clockin.service
+#   # 按实际路径修改 User / WorkingDirectory / ExecStart
+#   systemctl daemon-reload && systemctl enable --now face-clockin
+
+[Unit]
+Description=Face ClockIn (实人打卡)
+After=network-online.target
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=clockin
+Group=clockin
+WorkingDirectory=/opt/face-clockin
+ExecStart=/usr/bin/node /opt/face-clockin/server.js
+Restart=always
+RestartSec=3
+
+Environment=NODE_ENV=production
+
+# 只允许写应用目录，其余文件系统保持只读
+NoNewPrivileges=true
+PrivateTmp=true
+ProtectSystem=full
+ProtectHome=true
+ReadWritePaths=/opt/face-clockin
+
+[Install]
+WantedBy=multi-user.target

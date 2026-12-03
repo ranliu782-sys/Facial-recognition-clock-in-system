@@ -1,0 +1,242 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8" />
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover" />
+<title>管理后台 · 实人打卡</title>
+<link rel="stylesheet" href="/css/style.css" />
+<link rel="stylesheet" href="/css/admin.css" />
+</head>
+<body>
+<div class="wrap">
+
+  <header class="topbar">
+    <div class="brand"><span class="dot"></span><span>管理后台</span></div>
+    <span class="company" id="whoAmI"></span>
+  </header>
+
+  <!-- ============ 登录 ============ -->
+  <section id="loginView" class="card" hidden>
+    <div class="login-head">
+      <div class="login-ico">🔐</div>
+      <div class="login-title">管理员登录</div>
+      <div class="login-sub">设置打卡地址 · 添加人员与人脸照片</div>
+    </div>
+    <div class="field">
+      <label for="lgUser">账号</label>
+      <input id="lgUser" autocomplete="username" placeholder="admin" />
+    </div>
+    <div class="field">
+      <label for="lgPass">密码</label>
+      <input id="lgPass" type="password" autocomplete="current-password" placeholder="••••••" />
+    </div>
+    <button class="btn primary" id="lgBtn">登录</button>
+    <p class="tip" id="lgTip">默认账号 admin / admin123，首次登录后请立即修改密码</p>
+  </section>
+
+  <!-- ============ 强制改密 ============ -->
+  <section id="pwdView" class="card" hidden>
+    <div class="login-head">
+      <div class="login-ico">⚠️</div>
+      <div class="login-title">请先修改初始密码</div>
+      <div class="login-sub">为了账号安全，首次登录必须设置新密码</div>
+    </div>
+    <div class="field">
+      <label for="np1">新密码（至少 6 位）</label>
+      <input id="np1" type="password" autocomplete="new-password" />
+    </div>
+    <div class="field">
+      <label for="np2">确认新密码</label>
+      <input id="np2" type="password" autocomplete="new-password" />
+    </div>
+    <button class="btn primary" id="npBtn">保存并继续</button>
+  </section>
+
+  <!-- ============ 主体 ============ -->
+  <div id="appView" hidden>
+    <nav class="tabs">
+      <button class="tab on" data-tab="staff">人员</button>
+      <button class="tab" data-tab="site">打卡地址</button>
+      <button class="tab" data-tab="records">记录</button>
+      <button class="tab" data-tab="system">设置</button>
+    </nav>
+
+    <div class="notice" id="httpNotice" hidden>
+      <b>当前是 HTTP 访问</b>，浏览器会禁止自动定位与摄像头。请改用
+      <a id="httpsHint" href="#">HTTPS 地址</a> 打开本页。
+    </div>
+
+    <!-- ---- 人员 ---- -->
+    <section id="tabStaff">
+      <div class="card toolbar">
+        <input class="search" id="s-kw" placeholder="搜索工号 / 姓名 / 部门" />
+        <button class="btn primary small-btn" id="btnAdd">+ 新增</button>
+      </div>
+      <div class="card">
+        <ul class="plain staff" id="staffList"></ul>
+      </div>
+    </section>
+
+    <!-- ---- 打卡地址 ---- -->
+    <section id="tabSite" hidden>
+      <div class="card">
+        <div class="checks-head">已设置的打卡地址</div>
+        <ul class="plain" id="fenceList"></ul>
+      </div>
+
+      <div class="card">
+        <div class="checks-head" id="fenceFormTitle">新增打卡地址</div>
+        <div class="field">
+          <label>名称</label>
+          <input id="f-name" placeholder="总部办公室" />
+        </div>
+
+        <div class="field">
+          <label>粘贴坐标 <em>手机地图里长按地点可复制</em></label>
+          <div class="row" style="gap:8px">
+            <input id="f-paste" placeholder="例如 31.230400, 121.473700" />
+            <button class="btn ghost small-btn" id="f-parse" type="button">识别</button>
+          </div>
+        </div>
+
+        <div class="row">
+          <div class="field">
+            <label>纬度</label>
+            <input id="f-lat" placeholder="31.230400" inputmode="decimal" />
+          </div>
+          <div class="field">
+            <label>经度</label>
+            <input id="f-lng" placeholder="121.473700" inputmode="decimal" />
+          </div>
+        </div>
+        <div class="field">
+          <label>允许半径（米）</label>
+          <input id="f-radius" placeholder="300" inputmode="numeric" />
+        </div>
+        <button class="btn ghost" id="f-here">用当前位置自动填充</button>
+        <button class="btn primary" id="f-save">保存打卡地址</button>
+        <p class="tip">半径建议设为实际办公范围 + 40 米定位误差余量</p>
+      </div>
+
+      <div class="card">
+        <div class="checks-head">定位策略</div>
+        <label class="switch">
+          <input type="checkbox" id="s-require" />
+          <span>打卡必须校验定位</span>
+        </label>
+        <div class="field">
+          <label>定位精度上限（米）</label>
+          <input id="s-acc" inputmode="numeric" placeholder="80" />
+        </div>
+        <button class="btn primary" id="s-save">保存</button>
+      </div>
+    </section>
+
+    <!-- ---- 记录 ---- -->
+    <section id="tabRecords" hidden>
+      <div class="card toolbar">
+        <input type="date" id="r-date" class="date" />
+        <button class="btn ghost small-btn" id="r-export">导出 CSV</button>
+      </div>
+      <div class="card">
+        <ul class="plain records" id="recList"></ul>
+      </div>
+    </section>
+
+    <!-- ---- 系统设置 ---- -->
+    <section id="tabSystem" hidden>
+      <div class="card">
+        <div class="checks-head">单位信息</div>
+        <div class="field">
+          <label>名称</label>
+          <input id="c-company" placeholder="公司名称" />
+        </div>
+        <button class="btn primary" id="c-save">保存</button>
+      </div>
+
+      <div class="card">
+        <div class="checks-head">管理员账号</div>
+        <ul class="plain" id="adminList"></ul>
+        <div class="row" style="margin-top:10px">
+          <input id="a-user" placeholder="新账号" autocomplete="off" />
+          <input id="a-pass" type="password" placeholder="密码≥6位" autocomplete="new-password" />
+        </div>
+        <button class="btn ghost" id="a-add" style="margin-top:10px">添加管理员</button>
+      </div>
+
+      <div class="card">
+        <div class="checks-head">修改我的密码</div>
+        <div class="field"><label>原密码</label><input id="p-old" type="password" autocomplete="current-password" /></div>
+        <div class="field"><label>新密码</label><input id="p-new" type="password" autocomplete="new-password" /></div>
+        <button class="btn primary" id="p-save">修改密码</button>
+      </div>
+
+      <button class="btn ghost" id="logoutBtn" style="margin-bottom:14px">退出登录</button>
+    </section>
+  </div>
+</div>
+
+<!-- ============ 人员弹窗 ============ -->
+<div class="modal" id="modal" hidden>
+  <div class="modal-card">
+    <div class="modal-head">
+      <b id="m-title">新增人员</b>
+      <button class="x" id="m-close">×</button>
+    </div>
+
+    <div class="modal-body">
+      <div class="row">
+        <div class="field"><label>工号 *</label><input id="m-empNo" placeholder="A001" autocomplete="off" /></div>
+        <div class="field"><label>姓名 *</label><input id="m-name" placeholder="张三" autocomplete="off" /></div>
+      </div>
+      <div class="row">
+        <div class="field"><label>部门</label><input id="m-dept" placeholder="运营部" /></div>
+        <div class="field"><label>手机号</label><input id="m-phone" placeholder="选填" inputmode="tel" /></div>
+      </div>
+
+      <div class="mini-tabs" id="methodTabs">
+        <button data-m="camera" class="on">摄像头活体录入</button>
+        <button data-m="photo">上传照片</button>
+      </div>
+
+      <!-- 摄像头 -->
+      <div id="paneCamera">
+        <div class="cam small">
+          <video id="ev" playsinline muted autoplay></video>
+          <div class="cam-foot">
+            <div class="instr" id="e-instr">点击下方按钮开始核验</div>
+            <div class="sub" id="e-sub">需要完成随机动作，确认是真人</div>
+            <div class="bar"><i id="e-bar"></i></div>
+          </div>
+        </div>
+        <button class="btn primary" id="e-start">开始活体核验</button>
+      </div>
+
+      <!-- 照片 -->
+      <div id="panePhoto" hidden>
+        <label class="uploader" for="photoFile">
+          <input type="file" id="photoFile" accept="image/jpeg,image/png" hidden />
+          <div id="photoPrev" class="photo-prev">点击选择照片</div>
+        </label>
+        <div class="warn-box">
+          <b>注意</b>照片录入不经过活体检测，仅建议用于历史数据迁移。日常新增请用摄像头录入。
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="riskAck" />
+          <span>我已知晓并确认继续</span>
+        </label>
+      </div>
+
+      <div class="modal-foot">
+        <button class="btn ghost" id="m-cancel">取消</button>
+        <button class="btn primary" id="m-save" disabled>保存</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<script src="/js/vendor/face-api.min.js"></script>
+<script src="/js/liveness.js"></script>
+<script src="/js/admin.js"></script>
+</body>
+</html>

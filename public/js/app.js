@@ -1,0 +1,433 @@
+/* 实人打卡 · 主流程 */
+(function () {
+  'use strict';
+
+  const $ = (id) => document.getElementById(id);
+  const views = {
+    idle: $('viewIdle'),
+    capture: $('viewCapture'),
+    busy: $('viewBusy'),
+    result: $('viewResult'),
+  };
+
+  let cfg = null;
+  let stream = null;
+  let geoResult = null;
+  let geoBlocked = false;
+  let engine = null;
+  let lastChallenge = null;
+  let modelsReady = false;
+
+  /* ------------------------------------------------------------ 视图切换 */
+
+  function show(name) {
+    Object.keys(views).forEach((k) => (views[k].hidden = k !== name));
+    window.scrollTo(0, 0);
+  }
+
+  function setStep(n, state) {
+    document.querySelectorAll('#stepper li').forEach((li) => {
+      const s = Number(li.dataset.s);
+      li.classList.remove('on', 'done', 'fail');
+      if (s < n) li.classList.add('done');
+      if (s === n) li.classList.add(state === 'fail' ? 'fail' : 'on');
+    });
+  }
+
+  /* -------------------------------------------------------------- 定位 */
+
+  function geoLine(cls, text) {
+    const el = $('geoLine');
+    el.className = 'geo-line' + (cls ? ' ' + cls : '');
+    $('geoText').textContent = text;
+  }
+
+  async function locate() {
+    $('geoRetry').hidden = true;
+    geoResult = null;
+    geoLine('', '正在获取实时定位…');
+    try {
+      const pos = await GeoLocator.acquire({
+        want: 4,
+        maxWaitMs: 16000,
+        maxAccuracy: cfg.maxAccuracy,
+        onUpdate: (s, n) => {
+          geoLine('', `定位中… 精度 ±${Math.round(s.accuracy)} 米（已采 ${n} 次）`);
+        },
+      });
+      geoResult = pos;
+
+      const r = await fetch('/api/geo/check', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ geo: pos }),
+      }).then((x) => x.json());
+
+      if (r.distance == null) {
+        geoBlocked = true;
+        geoLine('bad', '管理员尚未设置打卡地址，请联系管理员');
+      } else if (r.ok) {
+        geoBlocked = false;
+        geoLine('ok', `已进入「${r.fence || '打卡点'}」范围（距中心 ${fmtDist(r.distance)}，精度 ±${pos.accuracy} 米）`);
+      } else {
+        geoBlocked = false;
+        const fence = r.checks.find((c) => c.key === 'geo_fence');
+        geoLine('bad', fence ? fence.detail : '定位校验未通过');
+      }
+      refreshStartBtn();
+    } catch (e) {
+      geoLine('bad', e.message || '定位失败');
+      $('geoRetry').hidden = false;
+      refreshStartBtn();
+    }
+  }
+
+  function fmtDist(m) {
+    return m < 1000 ? Math.round(m) + ' 米' : (m / 1000).toFixed(2) + ' 公里';
+  }
+
+  function refreshStartBtn() {
+    $('startBtn').disabled = !geoResult || geoBlocked;
+  }
+
+  /* -------------------------------------------------------------- 摄像头 */
+
+  async function openCamera() {
+    if (!navigator.mediaDevices || !navigator.mediaDevices.getUserMedia) {
+      throw new Error('当前浏览器不支持摄像头，请使用 Chrome / Safari 最新版');
+    }
+    if (!window.isSecureContext) {
+      throw new Error('摄像头需要 HTTPS 访问，请用 https:// 打开本页面');
+    }
+    stream = await navigator.mediaDevices.getUserMedia({
+      audio: false,
+      video: {
+        facingMode: 'user',
+        width: { ideal: 640 },
+        height: { ideal: 480 },
+        frameRate: { ideal: 24, max: 30 },
+      },
+    });
+    const v = $('cam');
+    v.srcObject = stream;
+    await v.play();
+    resizeOverlay();
+  }
+
+  function closeCamera() {
+    if (stream) {
+      stream.getTracks().forEach((t) => t.stop());
+      stream = null;
+    }
+  }
+
+  /* ------------------------------------------------------------ 遮罩绘制 */
+
+  const overlay = $('overlay');
+  const octx = overlay.getContext('2d');
+  let drawState = { arrow: null, phase: 0 };
+
+  function resizeOverlay() {
+    const dpr = Math.min(window.devicePixelRatio || 1, 2);
+    const r = overlay.getBoundingClientRect();
+    overlay.width = Math.round(r.width * dpr);
+    overlay.height = Math.round(r.height * dpr);
+    octx.setTransform(dpr, 0, 0, dpr, 0, 0);
+  }
+
+  function drawFrame() {
+    requestAnimationFrame(drawFrame);
+    const w = overlay.clientWidth;
+    const h = overlay.clientHeight;
+    if (!w) return;
+    const t = performance.now() / 1000;
+    octx.clearRect(0, 0, w, h);
+
+    const cx = w / 2;
+    const cy = h * 0.40;
+    const rx = w * 0.31;
+    const ry = h * 0.265;
+
+    // 椭圆外区域压暗，引导人脸入框
+    octx.save();
+    octx.fillStyle = 'rgba(8,12,22,0.5)';
+    octx.beginPath();
+    octx.rect(0, 0, w, h);
+    octx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    octx.fill('evenodd');
+    octx.restore();
+
+    octx.beginPath();
+    octx.ellipse(cx, cy, rx, ry, 0, 0, Math.PI * 2);
+    octx.strokeStyle = 'rgba(255,255,255,0.55)';
+    octx.lineWidth = 2;
+    octx.stroke();
+
+    // 四角括号
+    octx.strokeStyle = 'rgba(96,165,250,0.9)';
+    octx.lineWidth = 3;
+    octx.lineCap = 'round';
+    const b = 20;
+    const x0 = cx - rx, x1 = cx + rx, y0 = cy - ry, y1 = cy + ry;
+    [
+      [x0, y0 + b, x0, y0, x0 + b, y0],
+      [x1 - b, y0, x1, y0, x1, y0 + b],
+      [x0, y1 - b, x0, y1, x0 + b, y1],
+      [x1 - b, y1, x1, y1, x1, y1 - b],
+    ].forEach((p) => {
+      octx.beginPath();
+      octx.moveTo(p[0], p[1]);
+      octx.lineTo(p[2], p[3]);
+      octx.lineTo(p[4], p[5]);
+      octx.stroke();
+    });
+
+    // 方向指引箭头
+    const arrow = drawState.arrow;
+    if (arrow) {
+      const a = 0.55 + 0.45 * Math.sin(t * 4);
+      octx.globalAlpha = a;
+      octx.fillStyle = '#60a5fa';
+      octx.strokeStyle = '#60a5fa';
+      octx.lineWidth = 5;
+      if (arrow === 'left' || arrow === 'right') {
+        const dir = arrow === 'left' ? -1 : 1;
+        const px = cx + dir * (rx + 34);
+        const py = cy;
+        octx.beginPath();
+        octx.moveTo(px + dir * 14, py);
+        octx.lineTo(px - dir * 12, py - 17);
+        octx.lineTo(px - dir * 12, py + 17);
+        octx.closePath();
+        octx.fill();
+        octx.globalAlpha = a * 0.5;
+        for (let i = 1; i <= 2; i++) {
+          octx.beginPath();
+          octx.moveTo(px - dir * (26 + i * 20), py - 13);
+          octx.lineTo(px - dir * (36 + i * 20), py);
+          octx.lineTo(px - dir * (26 + i * 20), py + 13);
+          octx.stroke();
+        }
+      } else if (arrow === 'down') {
+        const px = cx;
+        const py = cy + ry + 30;
+        octx.beginPath();
+        octx.moveTo(px, py + 20);
+        octx.lineTo(px - 17, py - 4);
+        octx.lineTo(px + 17, py - 4);
+        octx.closePath();
+        octx.fill();
+      } else if (arrow === 'near') {
+        const py = cy + ry + 26;
+        [-1, 1].forEach((dir) => {
+          const px = cx + dir * 26;
+          octx.beginPath();
+          octx.moveTo(px, py);
+          octx.lineTo(px - dir * 12, py + 16);
+          octx.lineTo(px + dir * 4, py + 16);
+          octx.closePath();
+          octx.fill();
+        });
+      }
+      octx.globalAlpha = 1;
+    }
+  }
+
+  /* --------------------------------------------------------------- 打卡 */
+
+  async function startPunch() {
+    const empNo = $('empNo').value.trim();
+    setStep(2, 'on');
+    show('capture');
+    $('instr').textContent = '正在启动摄像头…';
+    $('sub').textContent = '';
+
+    // 模型首次下载较慢（约 5MB），先给个明确提示，避免用户以为卡住
+    if (!modelsReady) {
+      $('instr').textContent = '正在加载人脸模型…';
+      $('sub').textContent = '首次使用需下载约 5MB 模型，请保持网络通畅';
+      try {
+        await LivenessModels.loadModels();
+        modelsReady = true;
+      } catch (e) {
+        return failView('人脸模型加载失败', e.message || '请检查网络后重试');
+      }
+      $('instr').textContent = '正在启动摄像头…';
+      $('sub').textContent = '';
+    }
+
+    try {
+      await openCamera();
+    } catch (e) {
+      closeCamera();
+      setStep(2, 'fail');
+      return failView('无法打开摄像头', e.message || String(e));
+    }
+
+    try {
+      // 1) 向服务端申请随机挑战题目
+      const ch = await fetch('/api/challenge', { method: 'POST' }).then((r) => r.json());
+      lastChallenge = ch;
+
+      // 2) 执行活体
+      $('stepPill').textContent = `1 / ${ch.seq.length}`;
+      const DEBUG = /[?&]debug=1/.test(location.search);
+      engine = new LivenessEngine({
+        video: $('cam'),
+        seq: ch.seq,
+        debug: DEBUG,
+        onMetrics: (m) => {
+          const el = $('dbg');
+          el.hidden = false;
+          el.textContent =
+            `fps ${m.fps}   ${m.step}\n` +
+            `EAR ${m.ear.toFixed(3)} / 阈值 ${m.earThr.toFixed(3)}\n` +
+            `MAR ${m.mar.toFixed(2)}  yaw ${m.yaw.toFixed(2)}\n` +
+            `脸占 ${(m.ratio * 100).toFixed(0)}%`;
+        },
+        onStep: (s) => {
+          $('stepPill').textContent = `${s.index + 1} / ${s.total}`;
+          $('instr').textContent = s.text;
+          $('sub').textContent = s.hint || '';
+          drawState.arrow = s.arrow;
+          $('bar').style.width = '0%';
+        },
+        onHint: (t) => ($('sub').textContent = t),
+        onProgress: (p) => ($('bar').style.width = Math.min(100, p * 100) + '%'),
+      });
+
+      const evidence = await engine.run();
+      drawState.arrow = null;
+
+      // 3) 采集人脸特征（连拍 3 帧，服务端取最优，提升识别通过率）
+      $('instr').textContent = '正在采集人脸特征';
+      $('bar').style.width = '100%';
+      const descriptors = await engine.captureDescriptors(3);
+      if (!descriptors.length) throw new Error('未能提取人脸特征，请正对屏幕重试');
+
+      // 4) 提交服务端判定
+      setStep(3, 'on');
+      show('busy');
+      $('busyText').textContent = '正在校验活体与定位…';
+
+      const res = await fetch('/api/punch', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({
+          empNo: empNo || undefined,
+          sessionId: ch.sessionId,
+          faceDescriptor: descriptors[0],
+          faceDescriptors: descriptors,
+          evidence,
+          geo: geoResult,
+        }),
+      }).then((r) => r.json());
+
+      closeCamera();
+
+      if (res.error) {
+        setStep(3, 'fail');
+        return failView('打卡未完成', res.error);
+      }
+
+      setStep(4, res.ok ? 'on' : 'fail');
+      renderResult(res);
+    } catch (e) {
+      closeCamera();
+      setStep(2, 'fail');
+      failView('检测中断', e.message || String(e));
+    }
+  }
+
+  function resultCardEl() {
+    return $('resultCard');
+  }
+
+  function renderResult(res) {
+    const r = res.record || {};
+    const card = resultCardEl();
+    card.classList.toggle('fail', !res.ok);
+    $('resultIcon').textContent = res.ok ? '✓' : '!';
+    $('resultTitle').textContent = res.ok ? '打卡成功' : '打卡未通过';
+    $('resultSub').textContent = res.ok
+      ? `${r.name}（${r.empNo}）已记录${r.type === 'in' ? '上班' : '下班'}打卡`
+      : res.message || '存在未通过的校验项';
+
+    const meta = [];
+    if (r.time) meta.push(`<div><b>${r.time.slice(0, 5)}</b><span>打卡时间</span></div>`);
+    if (r.distance != null) meta.push(`<div><b>${fmtDist(r.distance)}</b><span>距打卡点</span></div>`);
+    if (geoResult) meta.push(`<div><b>±${geoResult.accuracy}<span style="font-size:11px">米</span></b><span>定位精度</span></div>`);
+    $('resultMeta').innerHTML = meta.join('');
+
+    const list = $('checkList');
+    list.innerHTML = (res.checks || [])
+      .map((c) => {
+        const cls = c.ok ? (c.soft ? 'ok' : 'ok') : c.soft ? 'warn' : 'no';
+        const ic = c.ok ? '✓' : c.soft ? '!' : '×';
+        return `<li class="${cls}"><span class="ic">${ic}</span><span><span class="k">${c.label}</span><span class="v">${c.detail}</span></span></li>`;
+      })
+      .join('');
+
+    show('result');
+  }
+
+  function failView(title, msg) {
+    const card = resultCardEl();
+    card.classList.add('fail');
+    $('resultIcon').textContent = '!';
+    $('resultTitle').textContent = title;
+    $('resultSub').textContent = msg;
+    $('resultMeta').innerHTML = '';
+    $('checkList').innerHTML = '';
+    show('result');
+  }
+
+  function reset() {
+    closeCamera();
+    geoResult = null;
+    setStep(1, 'on');
+    show('idle');
+    locate();
+  }
+
+  /* ---------------------------------------------------------------- 启动 */
+
+  async function boot() {
+    setStep(1, 'on');
+    drawFrame();
+    window.addEventListener('resize', () => {
+      if (!views.capture.hidden) resizeOverlay();
+    });
+
+    try {
+      cfg = await fetch('/api/config').then((r) => r.json());
+      $('siteName').textContent = cfg.siteName || '实人打卡';
+      $('company').textContent = cfg.company || '';
+      document.title = cfg.siteName || '实人打卡';
+    } catch (e) {
+      geoLine('bad', '无法连接服务器');
+      return;
+    }
+
+    if (!window.isSecureContext) {
+      geoLine('bad', '当前页面不是 HTTPS，浏览器将拒绝摄像头与定位');
+      return;
+    }
+    if (!cfg.fences || !cfg.fences.length) {
+      geoLine('bad', '管理员尚未设置打卡地址');
+      geoBlocked = true;
+    }
+
+    $('geoRetry').addEventListener('click', locate);
+    $('startBtn').addEventListener('click', startPunch);
+    $('againBtn').addEventListener('click', reset);
+
+    locate();
+    // 后台预热人脸模型，减少点击后的等待
+    LivenessModels.loadModels()
+      .then(() => (modelsReady = true))
+      .catch(() => {});
+  }
+
+  boot();
+})();
