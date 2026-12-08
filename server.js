@@ -29,6 +29,11 @@ const DEFAULT_CONFIG = {
   fences: [], // [{ id, name, lat, lng, radius }]
   requireGeo: true,
   maxAccuracy: 80,
+  // 上班日：0=周日 1=周一 … 6=周六。默认周一到周四，其余时间不用打卡
+  workDays: [1, 2, 3, 4],
+  enforceWorkDays: true,
+  // 请假 + 缺勤合计达到该次数，在管理端提示
+  warnThreshold: 3,
   thresholds: {
     matchDistance: 0.58,
     identifyDistance: 0.52,
@@ -148,6 +153,8 @@ function publicConfig() {
     requireGeo: cfg.requireGeo,
     maxAccuracy: cfg.maxAccuracy,
     fences: publicFences(),
+    workDays: cfg.workDays,
+    enforceWorkDays: cfg.enforceWorkDays,
   };
 }
 
@@ -159,6 +166,64 @@ function todayStr(d = new Date()) {
 function timeStr(d = new Date()) {
   const p = (n) => String(n).padStart(2, '0');
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
+}
+
+/* ------------------------------------------------------------ 日期工具 */
+
+const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+function parseDate(s) {
+  // 统一按本地时区解析 YYYY-MM-DD，避免 new Date('2026-12-07') 被当成 UTC
+  const m = /^(\d{4})-(\d{2})-(\d{2})$/.exec(String(s || ''));
+  if (!m) return null;
+  return new Date(Number(m[1]), Number(m[2]) - 1, Number(m[3]));
+}
+
+function addDays(s, n) {
+  const d = parseDate(s);
+  if (!d) return null;
+  d.setDate(d.getDate() + n);
+  return todayStr(d);
+}
+
+function weekdayOf(s) {
+  const d = parseDate(s);
+  return d ? d.getDay() : -1;
+}
+
+function isWorkDay(s) {
+  const days = Array.isArray(cfg.workDays) && cfg.workDays.length ? cfg.workDays : [1, 2, 3, 4];
+  return days.includes(weekdayOf(s));
+}
+
+/** 把 日/周/月 换算成起止日期 */
+function periodRange(period, dateStr) {
+  const base = parseDate(dateStr) ? dateStr : todayStr();
+  if (period === 'week') {
+    const wd = weekdayOf(base); // 0=周日
+    const offset = wd === 0 ? -6 : 1 - wd; // 归到本周一
+    const start = addDays(base, offset);
+    return { start, end: addDays(start, 6) };
+  }
+  if (period === 'month') {
+    const d = parseDate(base);
+    const start = `${d.getFullYear()}-${String(d.getMonth() + 1).padStart(2, '0')}-01`;
+    const last = new Date(d.getFullYear(), d.getMonth() + 1, 0);
+    return { start, end: todayStr(last) };
+  }
+  return { start: base, end: base }; // day
+}
+
+/** 区间内所有上班日 */
+function workDatesBetween(start, end) {
+  const out = [];
+  let cur = start;
+  let guard = 0;
+  while (cur && cur <= end && guard++ < 400) {
+    if (isWorkDay(cur)) out.push(cur);
+    cur = addDays(cur, 1);
+  }
+  return out;
 }
 
 function clientIp(req) {
@@ -315,6 +380,15 @@ app.post('/api/punch', (req, res) => {
   const geo = body.geo || {};
   // 前端可能上传多帧特征，统一按数组处理（单帧也兼容）
   const desc = Array.isArray(faceDescriptors) && faceDescriptors.length ? faceDescriptors : faceDescriptor;
+
+  // 非上班日（默认周五~周日）不接受打卡
+  const todayDate = todayStr();
+  if (cfg.enforceWorkDays && !isWorkDay(todayDate)) {
+    return res.status(400).json({
+      ok: false,
+      error: `今天是${WEEKDAY_CN[weekdayOf(todayDate)]}，不是打卡日`,
+    });
+  }
 
   // 1. 会话一次性
   const session = challenges.get(String(sessionId || ''));
@@ -576,19 +650,321 @@ app.post('/api/admin/config', requireAdmin, (req, res) => {
   if (b.siteName != null) cfg.siteName = String(b.siteName);
   if (b.requireGeo != null) cfg.requireGeo = !!b.requireGeo;
   if (b.maxAccuracy != null) cfg.maxAccuracy = Number(b.maxAccuracy);
+  if (b.enforceWorkDays != null) cfg.enforceWorkDays = !!b.enforceWorkDays;
+  if (b.warnThreshold != null) cfg.warnThreshold = Math.max(1, Number(b.warnThreshold) || 3);
+  if (Array.isArray(b.workDays)) {
+    const days = [...new Set(b.workDays.map(Number).filter((d) => d >= 0 && d <= 6))].sort();
+    cfg.workDays = days.length ? days : [1, 2, 3, 4];
+  }
   if (b.thresholds) cfg.thresholds = { ...cfg.thresholds, ...b.thresholds };
   saveConfig();
   const { adminToken, ...rest } = cfg;
   res.json({ ok: true, config: rest });
 });
 
+/* ------------------------------------------------------------- 请假 */
+
+function getLeaves() {
+  return store.read('leaves.json', []);
+}
+
+function saveLeaves(list) {
+  store.write('leaves.json', list);
+}
+
+/** 请假区间展开成「上班日」列表，非上班日不计入请假天数 */
+function leaveWorkDates(startDate, endDate) {
+  const out = [];
+  let cur = startDate;
+  let guard = 0;
+  while (cur && cur <= endDate && guard++ < 200) {
+    if (isWorkDay(cur)) out.push(cur);
+    cur = addDays(cur, 1);
+  }
+  return out;
+}
+
+/** 员工提交请假（公开接口，用工号+姓名做轻校验） */
+app.post('/api/leaves', (req, res) => {
+  const b = req.body || {};
+  const empNo = String(b.empNo || '').trim();
+  const name = String(b.name || '').trim();
+  const startDate = String(b.startDate || '').trim();
+  const endDate = String(b.endDate || startDate).trim();
+  const type = String(b.type || '事假').trim();
+  const reason = String(b.reason || '').trim().slice(0, 200);
+
+  if (!empNo || !name) return res.status(400).json({ ok: false, error: '请填写工号和姓名' });
+  if (!parseDate(startDate) || !parseDate(endDate)) {
+    return res.status(400).json({ ok: false, error: '请选择有效的请假日期' });
+  }
+  if (endDate < startDate) return res.status(400).json({ ok: false, error: '结束日期不能早于开始日期' });
+
+  const employee = getEmployees().find((e) => e.empNo === empNo);
+  if (!employee) return res.status(404).json({ ok: false, error: '工号不存在，请核对后重试' });
+  if (employee.name !== name) return res.status(400).json({ ok: false, error: '姓名与工号不匹配' });
+
+  const dates = leaveWorkDates(startDate, endDate);
+  if (!dates.length) return res.status(400).json({ ok: false, error: '所选日期内没有上班日，无需请假' });
+
+  const list = getLeaves();
+  const conflict = list.find(
+    (l) => l.empNo === empNo && l.status !== 'rejected' && (l.dates || []).some((d) => dates.includes(d))
+  );
+  if (conflict) {
+    return res.status(400).json({
+      ok: false,
+      error: `所选日期与已提交的申请重叠（${conflict.startDate} ~ ${conflict.endDate}）`,
+    });
+  }
+
+  const item = {
+    id: 'L' + Date.now().toString(36) + crypto.randomBytes(2).toString('hex'),
+    empNo,
+    name: employee.name,
+    dept: employee.dept || '',
+    startDate,
+    endDate,
+    dates,
+    days: dates.length,
+    type,
+    reason,
+    status: 'pending',
+    createdAt: new Date().toISOString(),
+    reviewedAt: null,
+    reviewNote: '',
+  };
+  list.push(item);
+  saveLeaves(list);
+  res.json({ ok: true, leave: item });
+});
+
+app.get('/api/leaves', requireAdmin, (req, res) => {
+  let list = getLeaves();
+  if (req.query.status) list = list.filter((l) => l.status === req.query.status);
+  if (req.query.start) list = list.filter((l) => l.endDate >= req.query.start);
+  if (req.query.end) list = list.filter((l) => l.startDate <= req.query.end);
+  res.json(list.slice().reverse());
+});
+
+app.post('/api/leaves/:id/review', requireAdmin, (req, res) => {
+  const { status, note } = req.body || {};
+  if (!['approved', 'rejected'].includes(status)) return res.status(400).json({ error: '状态不合法' });
+  const list = getLeaves();
+  const item = list.find((l) => l.id === req.params.id);
+  if (!item) return res.status(404).json({ error: '申请不存在' });
+  item.status = status;
+  item.reviewedAt = new Date().toISOString();
+  item.reviewNote = String(note || '').slice(0, 200);
+  saveLeaves(list);
+  res.json({ ok: true, leave: item });
+});
+
+app.delete('/api/leaves/:id', requireAdmin, (req, res) => {
+  saveLeaves(getLeaves().filter((l) => l.id !== req.params.id));
+  res.json({ ok: true });
+});
+
+/* ------------------------------------------- 异常提醒（请假 + 缺勤次数） */
+
+/** 统计某月每人的请假天数与缺勤天数，合计达到阈值即提示 */
+function computeAlerts(monthStr) {
+  const base = parseDate(monthStr || '') ? monthStr : todayStr();
+  const { start, end } = periodRange('month', base);
+  const today = todayStr();
+  // 只统计已经过去的日子，今天还没打卡不算缺勤
+  const pastWorkDates = workDatesBetween(start, end).filter((d) => d < today);
+  const threshold = Number(cfg.warnThreshold) || 3;
+
+  const okRecords = store.read('records.json', []).filter((r) => r.status === 'ok');
+  const punched = new Set(okRecords.map((r) => `${r.empNo}|${r.date}`));
+
+  const leaveSet = new Set();
+  getLeaves()
+    .filter((l) => l.status === 'approved')
+    .forEach((l) => (l.dates || []).forEach((d) => leaveSet.add(`${l.empNo}|${d}`)));
+
+  const rows = [];
+  for (const e of getEmployees()) {
+    const since = String(e.enrolledAt || '').slice(0, 10);
+    let leaveDays = 0;
+    let absentDays = 0;
+    const absentDates = [];
+    for (const d of pastWorkDates) {
+      if (since && d < since) continue; // 入职建档之前不算
+      const k = `${e.empNo}|${d}`;
+      if (leaveSet.has(k)) leaveDays++;
+      else if (!punched.has(k)) {
+        absentDays++;
+        absentDates.push(d);
+      }
+    }
+    const total = leaveDays + absentDays;
+    if (total >= threshold) {
+      rows.push({
+        empNo: e.empNo,
+        name: e.name,
+        dept: e.dept || '',
+        leaveDays,
+        absentDays,
+        total,
+        absentDates: absentDates.slice(-10),
+      });
+    }
+  }
+  rows.sort((a, b) => b.total - a.total);
+  return { month: start.slice(0, 7), threshold, count: rows.length, rows };
+}
+
+app.get('/api/admin/alerts', requireAdmin, (req, res) => {
+  res.json(computeAlerts(req.query.month));
+});
+
+/* ------------------------------------------------------------- 导出 */
+
+const PERIOD_CN = { day: '日报', week: '周报', month: '月报' };
+
+function csvOf(rows) {
+  const esc = (c) => `"${String(c == null ? '' : c).replace(/"/g, '""')}"`;
+  return '\uFEFF' + rows.map((r) => r.map(esc).join(',')).join('\r\n');
+}
+
+/** 考勤汇总：人员为行、上班日为列，格子里是打卡时间 / 请假 / 缺勤 */
+app.get('/api/export/attendance', requireAdmin, (req, res) => {
+  const period = ['day', 'week', 'month'].includes(req.query.period) ? req.query.period : 'day';
+  const { start, end } = periodRange(period, req.query.date);
+  const workDates = workDatesBetween(start, end);
+  const today = todayStr();
+
+  const records = store
+    .read('records.json', [])
+    .filter((r) => r.status === 'ok' && r.date >= start && r.date <= end);
+
+  const idx = new Map();
+  for (const r of records) {
+    const k = `${r.empNo}|${r.date}`;
+    const cur = idx.get(k) || { in: '', out: '' };
+    if (r.type === 'in') {
+      if (!cur.in || r.time < cur.in) cur.in = r.time;
+    } else if (!cur.out || r.time > cur.out) {
+      cur.out = r.time;
+    }
+    idx.set(k, cur);
+  }
+
+  const leaveSet = new Set();
+  getLeaves()
+    .filter((l) => l.status === 'approved')
+    .forEach((l) => (l.dates || []).forEach((d) => leaveSet.add(`${l.empNo}|${d}`)));
+
+  const head = [
+    '工号',
+    '姓名',
+    '部门',
+    ...workDates.map((d) => `${d.slice(5)} ${WEEKDAY_CN[weekdayOf(d)]}`),
+    '出勤(天)',
+    '请假(天)',
+    '缺勤(天)',
+  ];
+  const rows = [head];
+
+  for (const e of getEmployees()) {
+    const since = String(e.enrolledAt || '').slice(0, 10);
+    const cells = [];
+    let present = 0;
+    let leave = 0;
+    let absent = 0;
+    for (const d of workDates) {
+      const k = `${e.empNo}|${d}`;
+      if (since && d < since) {
+        cells.push('');
+        continue;
+      }
+      const rec = idx.get(k);
+      if (rec) {
+        present++;
+        cells.push(rec.in + (rec.out ? '-' + rec.out : ''));
+      } else if (leaveSet.has(k)) {
+        leave++;
+        cells.push('请假');
+      } else if (d < today) {
+        absent++;
+        cells.push('缺勤');
+      } else {
+        cells.push('');
+      }
+    }
+    rows.push([e.empNo, e.name, e.dept || '', ...cells, present, leave, absent]);
+  }
+
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader(
+    'Content-Disposition',
+    `attachment; filename="attendance-${period}-${start}${period === 'day' ? '' : '_' + end}.csv"`
+  );
+  res.send(csvOf(rows));
+});
+
+/** 请假名单导出 */
+app.get('/api/export/leaves', requireAdmin, (req, res) => {
+  const period = ['day', 'week', 'month', 'all'].includes(req.query.period) ? req.query.period : 'month';
+  const range = period === 'all' ? { start: '1970-01-01', end: '2999-12-31' } : periodRange(period, req.query.date);
+
+  const list = getLeaves()
+    .filter((l) => l.startDate <= range.end && l.endDate >= range.start)
+    .sort((a, b) => (a.startDate < b.startDate ? -1 : 1));
+
+  const statusCn = { pending: '待审批', approved: '已通过', rejected: '已驳回' };
+  const typeCn = { 事假: '事假', 病假: '病假', 年假: '年假', 调休: '调休', 其他: '其他' };
+
+  const head = [
+    '工号',
+    '姓名',
+    '部门',
+    '类型',
+    '开始日期',
+    '结束日期',
+    '请假天数',
+    '事由',
+    '状态',
+    '提交时间',
+    '审批时间',
+    '审批备注',
+  ];
+  const rows = [head];
+  for (const l of list) {
+    rows.push([
+      l.empNo,
+      l.name,
+      l.dept || '',
+      typeCn[l.type] || l.type,
+      l.startDate,
+      l.endDate,
+      l.days,
+      l.reason || '',
+      statusCn[l.status] || l.status,
+      String(l.createdAt || '').slice(0, 16).replace('T', ' '),
+      String(l.reviewedAt || '').slice(0, 16).replace('T', ' '),
+      l.reviewNote || '',
+    ]);
+  }
+
+  const tag = period === 'all' ? 'all' : `${period}-${range.start}`;
+  res.setHeader('Content-Type', 'text/csv; charset=utf-8');
+  res.setHeader('Content-Disposition', `attachment; filename="leaves-${tag}.csv"`);
+  res.send(csvOf(rows));
+});
+
 /* ------------------------------------------------------------- 记录 */
 
 app.get('/api/records', requireAdmin, (req, res) => {
-  const limit = Math.min(Number(req.query.limit) || 200, 2000);
-  const date = req.query.date;
+  const limit = Math.min(Number(req.query.limit) || 300, 3000);
   let list = store.read('records.json', []);
-  if (date) list = list.filter((r) => r.date === date);
+  // 打卡失败的记录默认不展示（数据仍保留），加 ?all=1 可查看全部
+  if (req.query.all !== '1') list = list.filter((r) => r.status === 'ok');
+  if (req.query.date) list = list.filter((r) => r.date === req.query.date);
+  if (req.query.start) list = list.filter((r) => r.date >= req.query.start);
+  if (req.query.end) list = list.filter((r) => r.date <= req.query.end);
   res.json(list.slice(-limit).reverse());
 });
 
@@ -598,7 +974,8 @@ app.delete('/api/records', requireAdmin, (req, res) => {
 });
 
 app.get('/api/records.csv', requireAdmin, (req, res) => {
-  const list = store.read('records.json', []);
+  // 只导出成功记录，失败记录不进入报表
+  const list = store.read('records.json', []).filter((r) => r.status === 'ok');
   const head = ['日期', '时间', '工号', '姓名', '部门', '类型', '状态', '打卡点', '纬度', '经度', '精度(米)', '距打卡点(米)', 'IP'];
   const rows = list.map((r) => [
     r.date,

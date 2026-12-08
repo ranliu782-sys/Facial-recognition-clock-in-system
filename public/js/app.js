@@ -5,6 +5,7 @@
   const $ = (id) => document.getElementById(id);
   const views = {
     idle: $('viewIdle'),
+    leave: $('viewLeave'),
     capture: $('viewCapture'),
     busy: $('viewBusy'),
     result: $('viewResult'),
@@ -14,6 +15,7 @@
   let stream = null;
   let geoResult = null;
   let geoBlocked = false;
+  let restDay = false;
   let engine = null;
   let lastChallenge = null;
   let modelsReady = false;
@@ -87,7 +89,51 @@
   }
 
   function refreshStartBtn() {
-    $('startBtn').disabled = !geoResult || geoBlocked;
+    $('startBtn').disabled = restDay || !geoResult || geoBlocked;
+  }
+
+  function toast(msg) {
+    const el = document.createElement('div');
+    el.className = 'toast';
+    el.textContent = msg;
+    document.body.appendChild(el);
+    setTimeout(() => el.remove(), 2400);
+  }
+
+  /* ---------------------------------------------------------- 工作日判断 */
+
+  const WEEK_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+  function workDaysList() {
+    return cfg && Array.isArray(cfg.workDays) && cfg.workDays.length ? cfg.workDays : [1, 2, 3, 4];
+  }
+
+  /** 今天不是上班日就显示休息提示，并禁用打卡 */
+  function checkWorkDay() {
+    const wd = new Date().getDay();
+    if (cfg && cfg.enforceWorkDays && !workDaysList().includes(wd)) {
+      restDay = true;
+      $('restBanner').hidden = false;
+      $('restTitle').textContent = `今天是${WEEK_CN[wd]}，休息日`;
+      $('restSub').textContent = '无需打卡，好好休息';
+      $('geoLine').hidden = true;
+      return true;
+    }
+    return false;
+  }
+
+  function workdaysInRange(a, b) {
+    if (!a || !b) return 0;
+    const days = workDaysList();
+    let n = 0;
+    const d = new Date(a + 'T00:00:00');
+    const end = new Date(b + 'T00:00:00');
+    let guard = 0;
+    while (d <= end && guard++ < 400) {
+      if (days.includes(d.getDay())) n++;
+      d.setDate(d.getDate() + 1);
+    }
+    return n;
   }
 
   /* -------------------------------------------------------------- 摄像头 */
@@ -390,6 +436,83 @@
     locate();
   }
 
+  /* -------------------------------------------------------------- 请假 */
+
+  function todayISO() {
+    const d = new Date();
+    const p = (n) => String(n).padStart(2, '0');
+    return `${d.getFullYear()}-${p(d.getMonth() + 1)}-${p(d.getDate())}`;
+  }
+
+  function updateLeaveSummary() {
+    const a = $('lv-start').value;
+    const b = $('lv-end').value || a;
+    const box = $('lvSummary');
+    if (!a) {
+      box.hidden = true;
+      return;
+    }
+    const n = workdaysInRange(a, b);
+    box.hidden = false;
+    box.textContent = n
+      ? `本次共 ${n} 个上班日（休息日不计入）`
+      : '所选区间内没有上班日，无需请假';
+  }
+
+  async function submitLeave() {
+    const body = {
+      empNo: $('lv-empNo').value.trim(),
+      name: $('lv-name').value.trim(),
+      startDate: $('lv-start').value,
+      endDate: $('lv-end').value || $('lv-start').value,
+      type: $('lv-type').value,
+      reason: $('lv-reason').value.trim(),
+    };
+    if (!body.empNo || !body.name) return toast('请填写工号和姓名');
+    if (!body.startDate) return toast('请选择开始日期');
+    if (body.endDate < body.startDate) return toast('结束日期不能早于开始日期');
+
+    const btn = $('lv-submit');
+    btn.disabled = true;
+    btn.textContent = '提交中…';
+    try {
+      const r = await fetch('/api/leaves', {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify(body),
+      });
+      const d = await r.json();
+      if (!r.ok) throw new Error(d.error || '提交失败');
+      toast('已提交，等待管理员审批');
+      $('lv-reason').value = '';
+      $('lvSummary').hidden = true;
+      document.querySelector('.stepper').hidden = false;
+      show('idle');
+    } catch (e) {
+      toast(e.message || '提交失败');
+    } finally {
+      btn.disabled = false;
+      btn.textContent = '提交申请';
+    }
+  }
+
+  function bindLeave() {
+    $('leaveBtn').addEventListener('click', () => {
+      document.querySelector('.stepper').hidden = true;
+      $('lv-empNo').value = $('empNo').value.trim();
+      if (!$('lv-start').value) $('lv-start').value = todayISO();
+      if (!$('lv-end').value) $('lv-end').value = todayISO();
+      updateLeaveSummary();
+      show('leave');
+    });
+    $('lv-back').addEventListener('click', () => {
+      document.querySelector('.stepper').hidden = false;
+      show('idle');
+    });
+    ['lv-start', 'lv-end'].forEach((id) => $(id).addEventListener('change', updateLeaveSummary));
+    $('lv-submit').addEventListener('click', submitLeave);
+  }
+
   /* ---------------------------------------------------------------- 启动 */
 
   async function boot() {
@@ -406,6 +529,15 @@
       document.title = cfg.siteName || '实人打卡';
     } catch (e) {
       geoLine('bad', '无法连接服务器');
+      return;
+    }
+
+    bindLeave();
+
+    // 休息日：不定位、不预热模型，直接停下
+    if (checkWorkDay()) {
+      $('startBtn').disabled = true;
+      $('startBtn').textContent = '今日无需打卡';
       return;
     }
 

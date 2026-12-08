@@ -96,6 +96,7 @@
     checkSecure();
     await Promise.all([loadStaff(), loadFences(), loadSystem()]);
     loadRecords();
+    loadAlerts();
     LivenessModels.loadModels().catch(() => {});
   }
 
@@ -228,7 +229,7 @@
     $('e-bar').style.width = '0%';
     $('photoPrev').className = 'photo-prev';
     $('photoPrev').style.backgroundImage = '';
-    $('photoPrev').textContent = '点击选择照片';
+    $('photoPrev').textContent = '点击选择照片，或拖进来 / Ctrl+V 粘贴';
     $('photoFile').value = '';
     $('riskAck').checked = false;
     setMethod('camera');
@@ -298,50 +299,125 @@
 
   async function onPhotoPicked(file) {
     if (!file) return;
+    const prev = $('photoPrev');
+    const setMsg = (t) => {
+      prev.className = 'photo-prev';
+      prev.style.backgroundImage = '';
+      prev.textContent = t;
+    };
+
+    const ext = (file.name.split('.').pop() || '').toLowerCase();
+    if (ext === 'heic' || ext === 'heif') {
+      return setMsg('iPhone 的 HEIC 格式浏览器读不了。请先在手机上把照片通过微信发给自己，另存为 JPG 再上传');
+    }
+    if (!/^image\//.test(file.type) && !/^(jpe?g|png|webp|bmp)$/.test(ext)) {
+      return setMsg('这不是图片文件，请选择 JPG / PNG 格式的照片');
+    }
+
+    setMsg('正在识别人脸，请稍候…');
+    pending = null;
+    refreshSaveBtn();
+
     try {
+      // 模型没加载完时先提示，避免误以为卡死
+      if (!window.__modelsReady) {
+        setMsg('首次使用需加载人脸模型，请稍候…');
+      }
       await LivenessModels.loadModels();
-      const img = await loadImage(file);
-      const res = await window.faceapi
-        .detectSingleFace(img, new window.faceapi.TinyFaceDetectorOptions({ inputSize: 416, scoreThreshold: 0.4 }))
-        .withFaceLandmarks()
-        .withFaceDescriptor();
+      window.__modelsReady = true;
+
+      const canvas = await loadImageCanvas(file);
+      const res = await detectFace(canvas);
 
       if (!res) {
-        $('photoPrev').textContent = '未检测到人脸，请换一张正脸照片';
-        pending = null;
-        refreshSaveBtn();
+        setMsg('未检测到人脸。请换一张清晰的正脸照，脸部不要太小、不要侧脸或遮挡');
         return;
       }
 
-      // 生成缩略图作为头像，同时回传原图特征
-      const targetW = 260;
-      const scale = targetW / img.width;
-      const c = document.createElement('canvas');
-      c.width = targetW;
-      c.height = Math.round(img.height * scale);
-      c.getContext('2d').drawImage(img, 0, 0, c.width, c.height);
-      const thumb = c.toDataURL('image/jpeg', 0.82);
-
-      $('photoPrev').className = 'photo-prev has-img';
-      $('photoPrev').style.backgroundImage = `url(${thumb})`;
-      $('photoPrev').textContent = '';
+      // 裁出人脸做头像，同时把特征交给服务端
+      const thumb = cropFace(canvas, res.detection.box);
+      prev.className = 'photo-prev has-img';
+      prev.style.backgroundImage = `url(${thumb})`;
+      prev.textContent = '';
 
       pending = { method: 'photo', descriptor: Array.from(res.descriptor), photo: thumb };
       $('riskAck').checked = false;
       refreshSaveBtn();
+      toast('已识别人脸，勾选下方确认后保存');
     } catch (e) {
-      toast('照片处理失败：' + e.message);
+      setMsg('处理失败：' + (e.message || e));
     }
   }
 
-  function loadImage(file) {
-    return new Promise((resolve, reject) => {
-      const url = URL.createObjectURL(file);
-      const img = new Image();
-      img.onload = () => resolve(img);
-      img.onerror = () => reject(new Error('图片无法读取'));
-      img.src = url;
-    });
+  /** 读图并归一化：处理 EXIF 方向、限制尺寸，统一转成 canvas 交给检测 */
+  async function loadImageCanvas(file) {
+    let src = null;
+    let w = 0;
+    let h = 0;
+
+    if (window.createImageBitmap) {
+      try {
+        src = await createImageBitmap(file, { imageOrientation: 'from-image' });
+        w = src.width;
+        h = src.height;
+      } catch (e) {
+        src = null;
+      }
+    }
+    if (!src) {
+      src = await new Promise((resolve, reject) => {
+        const url = URL.createObjectURL(file);
+        const img = new Image();
+        img.onload = () => {
+          URL.revokeObjectURL(url);
+          resolve(img);
+        };
+        img.onerror = () => {
+          URL.revokeObjectURL(url);
+          reject(new Error('图片无法读取，可能是 HEIC 等浏览器不支持的格式'));
+        };
+        img.src = url;
+      });
+      w = src.width;
+      h = src.height;
+    }
+
+    const maxSide = 1600;
+    const scale = Math.min(1, maxSide / Math.max(w, h));
+    const c = document.createElement('canvas');
+    c.width = Math.max(1, Math.round(w * scale));
+    c.height = Math.max(1, Math.round(h * scale));
+    c.getContext('2d').drawImage(src, 0, 0, c.width, c.height);
+    if (src.close) src.close();
+    return c;
+  }
+
+  /** 多个尺度依次尝试：远照/小脸用大 inputSize 才检得到 */
+  async function detectFace(canvas) {
+    const fa = window.faceapi;
+    for (const size of [416, 608, 320]) {
+      const r = await fa
+        .detectSingleFace(canvas, new fa.TinyFaceDetectorOptions({ inputSize: size, scoreThreshold: 0.3 }))
+        .withFaceLandmarks()
+        .withFaceDescriptor();
+      if (r) return r;
+    }
+    return null;
+  }
+
+  /** 按检测框裁出方形头像 */
+  function cropFace(canvas, box) {
+    const cx = box.x + box.width / 2;
+    const cy = box.y + box.height / 2;
+    const side = Math.max(box.width, box.height) * 1.7;
+    const sx = Math.max(0, cx - side / 2);
+    const sy = Math.max(0, cy - side / 2);
+    const size = Math.min(side, canvas.width - sx, canvas.height - sy);
+    const out = document.createElement('canvas');
+    out.width = 260;
+    out.height = 260;
+    out.getContext('2d').drawImage(canvas, sx, sy, size, size, 0, 0, 260, 260);
+    return out.toDataURL('image/jpeg', 0.85);
   }
 
   /* ---------------------------------------------------------------- 保存 */
@@ -477,6 +553,9 @@
       $('c-company').value = cfg.company || '';
       $('s-require').checked = !!cfg.requireGeo;
       $('s-acc').value = cfg.maxAccuracy || 80;
+      renderWeekPicker(Array.isArray(cfg.workDays) && cfg.workDays.length ? cfg.workDays : [1, 2, 3, 4]);
+      $('s-enforce').checked = !!cfg.enforceWorkDays;
+      $('s-warn').value = cfg.warnThreshold || 3;
       const admins = await api('/api/admins');
       $('adminList').innerHTML = admins
         .map(
@@ -512,37 +591,149 @@
 
   /* ---------------------------------------------------------------- 记录 */
 
+  const WEEK_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
+
+  /** 前端算周期区间，仅用于展示与传参，实际统计仍在服务端 */
+  function periodRange(period, dateStr) {
+    const p = (n) => String(n).padStart(2, '0');
+    const fmt = (x) => `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())}`;
+    const base = dateStr || new Date().toISOString().slice(0, 10);
+    const d = new Date(base + 'T00:00:00');
+    if (period === 'week') {
+      const wd = d.getDay();
+      const offset = wd === 0 ? -6 : 1 - wd;
+      const start = new Date(d);
+      start.setDate(d.getDate() + offset);
+      const end = new Date(start);
+      end.setDate(start.getDate() + 6);
+      return { start: fmt(start), end: fmt(end) };
+    }
+    if (period === 'month') {
+      return { start: fmt(new Date(d.getFullYear(), d.getMonth(), 1)), end: fmt(new Date(d.getFullYear(), d.getMonth() + 1, 0)) };
+    }
+    return { start: base, end: base };
+  }
+
+  function refreshRangeHint() {
+    const { start, end } = periodRange($('r-period').value || 'day', $('r-date').value);
+    const wd = WEEK_CN[new Date(start + 'T00:00:00').getDay()];
+    $('r-range').textContent =
+      start === end ? `统计区间：${start}（${wd}）` : `统计区间：${start} ~ ${end}`;
+    return { start, end };
+  }
+
   async function loadRecords() {
     try {
-      const date = $('r-date').value;
-      const list = await api('/api/records?limit=300' + (date ? '&date=' + date : ''));
+      const { start, end } = refreshRangeHint();
+      const list = await api(`/api/records?limit=500&start=${start}&end=${end}`);
       if (!list.length) {
-        $('recList').innerHTML = '<li class="empty">该日期暂无记录</li>';
+        $('recList').innerHTML = '<li class="empty">该区间暂无打卡记录</li>';
         return;
       }
       $('recList').innerHTML = list
         .map((r) => {
           const badge = `<span class="tag ${r.type}">${r.type === 'in' ? '上班' : '下班'}</span>`;
-          const st = `<span class="tag ${r.status === 'ok' ? 'ok' : 'bad'}">${r.status === 'ok' ? '成功' : '拒绝'}</span>`;
           const thumb =
             r.shots && r.shots[0]
               ? `<img class="thumb" src="/shots/${encodeURIComponent(r.shots[0])}?token=${encodeURIComponent(token)}" alt="">`
               : `<div class="thumb"></div>`;
-          const fails = (r.checks || []).filter((c) => !c.ok && !c.soft).map((c) => c.label + '：' + c.detail);
           return `<li>
             ${thumb}
             <div style="flex:1">
-              <div class="who">${esc(r.name)} ${badge} ${st}</div>
-              <div class="line2">${r.time} · ${r.fence ? esc(r.fence) : '无打卡点'}${
+              <div class="who">${esc(r.name)} ${badge}</div>
+              <div class="line2">${r.date} ${r.time} · ${r.fence ? esc(r.fence) : '无打卡点'}${
             r.distance == null ? '' : ' · ' + r.distance + ' 米'
-          }${r.geo && r.geo.accuracy ? ' · ±' + Math.round(r.geo.accuracy) + '米' : ''}</div>
-              ${fails.length ? `<div class="line2" style="color:#dc2626">未通过：${esc(fails.join('；'))}</div>` : ''}
+          }</div>
             </div>
           </li>`;
         })
         .join('');
     } catch (e) {
       toast(e.message);
+    }
+  }
+
+  /* ---------------------------------------------------------------- 请假 */
+
+  let leaves = [];
+
+  async function loadLeaves() {
+    try {
+      const status = $('lv-status').value;
+      leaves = await api('/api/leaves' + (status ? '?status=' + status : ''));
+      renderLeaves();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  function renderLeaves() {
+    if (!leaves.length) {
+      $('leaveList').innerHTML = '<li class="empty">没有请假申请</li>';
+      return;
+    }
+    const stCn = { pending: '待审批', approved: '已通过', rejected: '已驳回' };
+    const cls = { pending: '', approved: 'ok', rejected: 'bad' };
+    $('leaveList').innerHTML = leaves
+      .map(
+        (l) => `<li data-id="${esc(l.id)}">
+        <div style="flex:1">
+          <div class="who">${esc(l.name)} <span class="meta">${esc(l.empNo)}</span>
+            <span class="tag ${cls[l.status] || ''}">${stCn[l.status] || l.status}</span>
+          </div>
+          <div class="leave-dates">${esc(l.type)} · ${l.startDate}${
+          l.startDate === l.endDate ? '' : ' ~ ' + l.endDate
+        } · ${l.days} 天</div>
+          ${l.reason ? `<div class="leave-dates">事由：${esc(l.reason)}</div>` : ''}
+        </div>
+        ${
+          l.status === 'pending'
+            ? '<div class="review-btns"><button class="ok">通过</button><button class="no">驳回</button></div>'
+            : ''
+        }
+      </li>`
+      )
+      .join('');
+
+    $('leaveList').querySelectorAll('li[data-id]').forEach((li) => {
+      const id = li.dataset.id;
+      const okBtn = li.querySelector('.ok');
+      const noBtn = li.querySelector('.no');
+      if (okBtn) okBtn.addEventListener('click', () => reviewLeave(id, 'approved'));
+      if (noBtn) noBtn.addEventListener('click', () => reviewLeave(id, 'rejected'));
+    });
+  }
+
+  async function reviewLeave(id, status) {
+    try {
+      await api('/api/leaves/' + encodeURIComponent(id) + '/review', { method: 'POST', body: { status } });
+      toast(status === 'approved' ? '已通过' : '已驳回');
+      loadLeaves();
+      loadAlerts();
+    } catch (e) {
+      toast(e.message);
+    }
+  }
+
+  /* ------------------------------------------------------------ 异常提醒 */
+
+  async function loadAlerts() {
+    try {
+      const d = await api('/api/admin/alerts');
+      if (!d.count) {
+        $('alertBox').hidden = true;
+        return;
+      }
+      $('alertBox').hidden = false;
+      $('alertTitle').textContent = `${d.month} 月有 ${d.count} 人请假 / 缺勤合计达到 ${d.threshold} 次`;
+      $('alertList').innerHTML = d.rows
+        .map(
+          (r) =>
+            `<li><b>${esc(r.name)}（${esc(r.empNo)}）</b><span>请假 ${r.leaveDays} · 缺勤 ${r.absentDays}</span></li>`
+        )
+        .join('');
+    } catch (e) {
+      /* 提醒失败不影响主流程 */
     }
   }
 
@@ -555,9 +746,20 @@
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
       document.querySelectorAll('.tab').forEach((b) => b.classList.toggle('on', b === btn));
-      const map = { staff: 'tabStaff', site: 'tabSite', records: 'tabRecords', system: 'tabSystem' };
+      const map = {
+        staff: 'tabStaff',
+        leave: 'tabLeave',
+        site: 'tabSite',
+        records: 'tabRecords',
+        system: 'tabSystem',
+      };
       Object.keys(map).forEach((k) => ($(map[k]).hidden = k !== btn.dataset.tab));
-      if (btn.dataset.tab === 'records') loadRecords();
+      const tab = btn.dataset.tab;
+      if (tab === 'records') loadRecords();
+      if (tab === 'leave') {
+        loadLeaves();
+        loadAlerts();
+      }
     });
   });
 
@@ -573,6 +775,42 @@
   );
 
   $('photoFile').addEventListener('change', (e) => onPhotoPicked(e.target.files[0]));
+
+  /* 拖拽 / 粘贴图片：电脑上比点文件夹方便 */
+  const uploader = document.querySelector('.uploader');
+  if (uploader) {
+    ['dragenter', 'dragover'].forEach((ev) =>
+      uploader.addEventListener(ev, (e) => {
+        e.preventDefault();
+        uploader.classList.add('drag');
+      })
+    );
+    ['dragleave', 'drop'].forEach((ev) =>
+      uploader.addEventListener(ev, (e) => {
+        e.preventDefault();
+        uploader.classList.remove('drag');
+      })
+    );
+    uploader.addEventListener('drop', (e) => {
+      const f = e.dataTransfer && e.dataTransfer.files && e.dataTransfer.files[0];
+      if (f) onPhotoPicked(f);
+    });
+  }
+  document.addEventListener('paste', (e) => {
+    if ($('modal').hidden) return;
+    const items = e.clipboardData && e.clipboardData.items;
+    if (!items) return;
+    for (const it of items) {
+      if (it.type && it.type.indexOf('image/') === 0) {
+        const f = it.getAsFile();
+        if (f) {
+          onPhotoPicked(f);
+          e.preventDefault();
+        }
+        break;
+      }
+    }
+  });
   $('riskAck').addEventListener('change', refreshSaveBtn);
 
   $('m-empNo').addEventListener('input', refreshSaveBtn);
@@ -695,10 +933,79 @@
 
   $('logoutBtn').addEventListener('click', () => doLogout(false));
 
-  $('r-date').value = new Date().toISOString().slice(0, 10);
+  /* 记录 / 导出 */
+  const today = new Date().toISOString().slice(0, 10);
+  $('r-date').value = today;
+  $('lv-date').value = today;
+
+  $('r-period').addEventListener('change', loadRecords);
   $('r-date').addEventListener('change', loadRecords);
-  $('r-export').addEventListener('click', () => {
-    window.open('/api/records.csv?token=' + encodeURIComponent(token), '_blank');
+
+  function download(url) {
+    window.open(url + (url.includes('?') ? '&' : '?') + 'token=' + encodeURIComponent(token), '_blank');
+  }
+
+  $('r-exp-att').addEventListener('click', () => {
+    const p = $('r-period').value;
+    download(`/api/export/attendance?period=${p}&date=${$('r-date').value}`);
+  });
+
+  $('r-exp-leave').addEventListener('click', () => {
+    const p = $('r-period').value;
+    download(`/api/export/leaves?period=${p}&date=${$('r-date').value}`);
+  });
+
+  /* 请假 */
+  $('lv-status').addEventListener('change', loadLeaves);
+
+  $('lv-export').addEventListener('click', () => download('/api/export/leaves?period=all'));
+
+  $('lv-export2').addEventListener('click', () => {
+    const p = $('lv-period').value;
+    download(`/api/export/leaves?period=${p}&date=${$('lv-date').value}`);
+  });
+
+  /* 考勤规则 */
+  const WEEK_DAYS = [
+    { d: 1, t: '一' },
+    { d: 2, t: '二' },
+    { d: 3, t: '三' },
+    { d: 4, t: '四' },
+    { d: 5, t: '五' },
+    { d: 6, t: '六' },
+    { d: 0, t: '日' },
+  ];
+
+  function renderWeekPicker(selected) {
+    $('wdPicker').innerHTML = WEEK_DAYS.map(
+      (w) => `<button type="button" data-d="${w.d}" class="${selected.includes(w.d) ? 'on' : ''}">周${w.t}</button>`
+    ).join('');
+    $('wdPicker').querySelectorAll('button').forEach((b) => {
+      b.addEventListener('click', () => b.classList.toggle('on'));
+    });
+  }
+
+  function pickedWeekdays() {
+    return [...$('wdPicker').querySelectorAll('button.on')].map((b) => Number(b.dataset.d));
+  }
+
+  $('s-rule-save').addEventListener('click', async () => {
+    const workDays = pickedWeekdays();
+    if (!workDays.length) return toast('至少选择一个上班日');
+    try {
+      await api('/api/admin/config', {
+        method: 'POST',
+        body: {
+          workDays,
+          enforceWorkDays: $('s-enforce').checked,
+          warnThreshold: Number($('s-warn').value) || 3,
+        },
+      });
+      toast('考勤规则已保存');
+      loadAlerts();
+    } catch (e) {
+      toast(e.message);
+    }
   });
 
   /* ---------------------------------------------------------------- 启动 */

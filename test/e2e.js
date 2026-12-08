@@ -96,6 +96,7 @@ function goodEvidence(seq) {
   console.log('\n[他人冒充]', imp.ok ? '通过 ✗（有问题）' : '拒绝 ✓');
   (imp.checks || []).filter((c) => !c.ok).forEach((c) => console.log('   ✗', c.label, '-', c.detail));
 
-  const recs = await fetch(BASE + '/api/records?limit=10&token=' + TOKEN).then((r) => r.json());
+  // 默认接口只返回成功记录，这里用 all=1 确认被拒绝的记录也确实落库了
+  const recs = await fetch(BASE + '/api/records?limit=10&all=1&token=' + TOKEN).then((r) => r.json());
   console.log('\n记录条数:', recs.length, '| 状态:', recs.map((r) => r.status).join(','));
 })();

@@ -27,6 +27,11 @@
 
   <!-- ① 待机 -->
   <section id="viewIdle" class="card">
+    <div class="rest-banner" id="restBanner" hidden>
+      <b id="restTitle">今天是休息日</b>
+      <span id="restSub">无需打卡</span>
+    </div>
+
     <div class="field">
       <label for="empNo">工号 <em>可留空，自动识别人脸</em></label>
       <input id="empNo" type="text" inputmode="text" autocomplete="off" placeholder="例如 A001" />
@@ -40,6 +45,35 @@
 
     <button class="btn primary" id="startBtn" disabled>开始打卡</button>
     <p class="tip">打卡需通过活体检测，且需处于打卡点允许范围内</p>
+    <button class="link-btn" id="leaveBtn">申请请假</button>
+  </section>
+
+  <!-- ①-b 请假申请 -->
+  <section id="viewLeave" class="card" hidden>
+    <div class="checks-head">请假申请</div>
+    <div class="row">
+      <div class="field"><label>工号 *</label><input id="lv-empNo" placeholder="A001" autocomplete="off" /></div>
+      <div class="field"><label>姓名 *</label><input id="lv-name" placeholder="张三" autocomplete="off" /></div>
+    </div>
+    <div class="row">
+      <div class="field"><label>开始日期 *</label><input id="lv-start" type="date" /></div>
+      <div class="field"><label>结束日期 *</label><input id="lv-end" type="date" /></div>
+    </div>
+    <div class="field">
+      <label>类型</label>
+      <select id="lv-type">
+        <option>事假</option>
+        <option>病假</option>
+        <option>年假</option>
+        <option>调休</option>
+        <option>其他</option>
+      </select>
+    </div>
+    <div class="field"><label>事由</label><input id="lv-reason" placeholder="选填" maxlength="200" /></div>
+    <div class="leave-summary" id="lvSummary" hidden></div>
+    <button class="btn primary" id="lv-submit">提交申请</button>
+    <button class="btn ghost" id="lv-back">返回打卡</button>
+    <p class="tip">提交后由管理员审批，通过后才计入请假；仅工作日计入请假天数</p>
   </section>
 
   <!-- ② 采集 -->

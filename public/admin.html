@@ -56,7 +56,8 @@
   <div id="appView" hidden>
     <nav class="tabs">
       <button class="tab on" data-tab="staff">人员</button>
-      <button class="tab" data-tab="site">打卡地址</button>
+      <button class="tab" data-tab="leave">请假</button>
+      <button class="tab" data-tab="site">地址</button>
       <button class="tab" data-tab="records">记录</button>
       <button class="tab" data-tab="system">设置</button>
     </nav>
@@ -64,6 +65,12 @@
     <div class="notice" id="httpNotice" hidden>
       <b>当前是 HTTP 访问</b>，浏览器会禁止自动定位与摄像头。请改用
       <a id="httpsHint" href="#">HTTPS 地址</a> 打开本页。
+    </div>
+
+    <!-- ---- 异常提醒 ---- -->
+    <div class="alert-box" id="alertBox" hidden>
+      <div class="alert-title" id="alertTitle"></div>
+      <ul class="alert-list" id="alertList"></ul>
     </div>
 
     <!-- ---- 人员 ---- -->
@@ -132,12 +139,53 @@
       </div>
     </section>
 
+    <!-- ---- 请假 ---- -->
+    <section id="tabLeave" hidden>
+      <div class="card toolbar">
+        <select id="lv-status" class="sel">
+          <option value="pending">待审批</option>
+          <option value="approved">已通过</option>
+          <option value="rejected">已驳回</option>
+          <option value="">全部</option>
+        </select>
+        <button class="btn ghost small-btn" id="lv-export">导出</button>
+      </div>
+      <div class="card">
+        <ul class="plain" id="leaveList"></ul>
+      </div>
+      <div class="card">
+        <div class="checks-head">按周期导出请假名单</div>
+        <div class="row">
+          <select id="lv-period" class="sel">
+            <option value="month">本月</option>
+            <option value="week">本周</option>
+            <option value="day">当日</option>
+            <option value="all">全部</option>
+          </select>
+          <input type="date" id="lv-date" class="date" />
+        </div>
+        <button class="btn primary" id="lv-export2">导出名单 CSV</button>
+      </div>
+    </section>
+
     <!-- ---- 记录 ---- -->
     <section id="tabRecords" hidden>
       <div class="card toolbar">
+        <select id="r-period" class="sel">
+          <option value="day">日报</option>
+          <option value="week">周报</option>
+          <option value="month">月报</option>
+        </select>
         <input type="date" id="r-date" class="date" />
-        <button class="btn ghost small-btn" id="r-export">导出 CSV</button>
       </div>
+
+      <div class="card">
+        <div class="checks-head">导出考勤</div>
+        <p class="tip" id="r-range">—</p>
+        <button class="btn primary" id="r-exp-att">导出考勤表</button>
+        <button class="btn ghost" id="r-exp-leave">导出请假名单</button>
+      </div>
+
       <div class="card">
         <ul class="plain records" id="recList"></ul>
       </div>
@@ -152,6 +200,23 @@
           <input id="c-company" placeholder="公司名称" />
         </div>
         <button class="btn primary" id="c-save">保存</button>
+      </div>
+
+      <div class="card">
+        <div class="checks-head">考勤规则</div>
+        <div class="field">
+          <label>上班日 <em>点选需要打卡的星期</em></label>
+          <div class="weekday-picker" id="wdPicker"></div>
+        </div>
+        <label class="switch">
+          <input type="checkbox" id="s-enforce" />
+          <span>非上班日不允许打卡</span>
+        </label>
+        <div class="field">
+          <label>提醒阈值（请假 + 缺勤合计达到几次）</label>
+          <input id="s-warn" inputmode="numeric" placeholder="3" />
+        </div>
+        <button class="btn primary" id="s-rule-save">保存规则</button>
       </div>
 
       <div class="card">
@@ -215,9 +280,15 @@
       <!-- 照片 -->
       <div id="panePhoto" hidden>
         <label class="uploader" for="photoFile">
-          <input type="file" id="photoFile" accept="image/jpeg,image/png" hidden />
-          <div id="photoPrev" class="photo-prev">点击选择照片</div>
+          <!-- 不加 accept 限制：加了之后 Windows 选择框会把 HEIC 等照片都过滤掉，
+               用户会以为文件夹是空的。格式在 JS 里再判断 -->
+          <input type="file" id="photoFile" hidden />
+          <div id="photoPrev" class="photo-prev">点击选择照片，或拖进来 / Ctrl+V 粘贴</div>
         </label>
+        <p class="tip">
+          支持 JPG / PNG / WEBP。若在「本机照片」里看不到图片，把选择框右下角的文件类型改成「所有文件」。
+          iPhone 的 HEIC 需要先转成 JPG（微信发一遍给自己即可）
+        </p>
         <div class="warn-box">
           <b>注意</b>照片录入不经过活体检测，仅建议用于历史数据迁移。日常新增请用摄像头录入。
         </div>

@@ -112,6 +112,94 @@
 
 .btn.ghost + .btn.primary { margin-top: 10px; }
 
+/* ---------------- 下拉框 ---------------- */
+.sel {
+  height: 40px;
+  padding: 0 10px;
+  border: 1.5px solid var(--line);
+  border-radius: 10px;
+  font-size: 13px;
+  font-family: inherit;
+  background: #f8fafc;
+  color: var(--ink);
+  outline: none;
+  flex: 0 0 auto;
+}
+
+/* ---------------- 异常提醒 ---------------- */
+.alert-box {
+  background: #fef2f2;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  border-radius: 12px;
+  padding: 12px 14px;
+  margin-bottom: 14px;
+}
+.alert-title {
+  font-size: 13px;
+  font-weight: 600;
+  margin-bottom: 8px;
+}
+.alert-list {
+  list-style: none;
+  margin: 0;
+  padding: 0;
+  font-size: 12.5px;
+  line-height: 1.75;
+}
+.alert-list li {
+  display: flex;
+  justify-content: space-between;
+  gap: 10px;
+}
+.alert-list li b { font-weight: 600; }
+
+/* ---------------- 上班日选择 ---------------- */
+.weekday-picker {
+  display: flex;
+  gap: 6px;
+  flex-wrap: wrap;
+}
+.weekday-picker button {
+  flex: 1;
+  min-width: 42px;
+  height: 38px;
+  border: 1.5px solid var(--line);
+  background: #f8fafc;
+  color: var(--sub);
+  border-radius: 9px;
+  font-size: 12.5px;
+  font-family: inherit;
+  cursor: pointer;
+  transition: .15s;
+}
+.weekday-picker button.on {
+  background: var(--primary-soft);
+  border-color: var(--primary);
+  color: var(--primary);
+  font-weight: 600;
+}
+
+/* ---------------- 请假条目 ---------------- */
+.leave-dates {
+  font-size: 11.5px;
+  color: var(--sub);
+  margin-top: 3px;
+}
+.review-btns { display: flex; gap: 5px; flex: 0 0 auto; }
+.review-btns button {
+  border: 0;
+  font-family: inherit;
+  font-size: 11.5px;
+  padding: 6px 9px;
+  border-radius: 8px;
+  cursor: pointer;
+  background: #f4f6fb;
+  color: var(--sub);
+}
+.review-btns .ok:hover { background: var(--ok-soft); color: var(--ok); }
+.review-btns .no:hover { background: var(--bad-soft); color: var(--bad); }
+
 /* ---------------- 列表 ---------------- */
 ul.plain { list-style: none; margin: 0; padding: 0; }
 ul.plain li {
@@ -284,6 +372,11 @@ ul.plain li .meta { color: var(--sub); font-size: 11.5px; }
   background-position: center;
 }
 .photo-prev.has-img { border-style: solid; border-color: var(--line); color: transparent; }
+.uploader.drag .photo-prev {
+  border-color: var(--primary);
+  background: var(--primary-soft);
+  color: var(--primary);
+}
 
 .warn-box {
   background: #fffbeb;
