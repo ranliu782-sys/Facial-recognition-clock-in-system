@@ -168,6 +168,24 @@ function timeStr(d = new Date()) {
   return `${p(d.getHours())}:${p(d.getMinutes())}:${p(d.getSeconds())}`;
 }
 
+/** 把 ISO 时间统一转成北京时间字符串（导出用，不受浏览器/服务器时区影响） */
+function fmtLocal(iso) {
+  if (!iso) return '';
+  const d = new Date(iso);
+  if (Number.isNaN(d.getTime())) return '';
+  return d
+    .toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    })
+    .replace(/\//g, '-');
+}
+
 /* ------------------------------------------------------------ 日期工具 */
 
 const WEEKDAY_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
@@ -364,6 +382,19 @@ app.delete('/api/admins/:id', requireAdmin, (req, res) => {
 /* ------------------------------------------------------------- 打卡相关 */
 
 app.get('/api/config', (req, res) => res.json(publicConfig()));
+
+/** 服务器时间：排查时区/时钟问题用 */
+app.get('/api/time', (req, res) => {
+  const now = new Date();
+  res.json({
+    ts: now.getTime(),
+    server: fmtLocal(now.toISOString()),
+    date: todayStr(now),
+    weekday: WEEKDAY_CN[now.getDay()],
+    tz: 'Asia/Shanghai (UTC+8)',
+    workDay: isWorkDay(todayStr(now)),
+  });
+});
 
 app.post('/api/challenge', (req, res) => res.json(newChallenge()));
 
@@ -943,8 +974,8 @@ app.get('/api/export/leaves', requireAdmin, (req, res) => {
       l.days,
       l.reason || '',
       statusCn[l.status] || l.status,
-      String(l.createdAt || '').slice(0, 16).replace('T', ' '),
-      String(l.reviewedAt || '').slice(0, 16).replace('T', ' '),
+      fmtLocal(l.createdAt),
+      fmtLocal(l.reviewedAt),
       l.reviewNote || '',
     ]);
   }

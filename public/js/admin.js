@@ -97,6 +97,7 @@
     await Promise.all([loadStaff(), loadFences(), loadSystem()]);
     loadRecords();
     loadAlerts();
+    loadServerTime();
     LivenessModels.loadModels().catch(() => {});
   }
 
@@ -545,6 +546,22 @@
     }
   }
 
+  /* ------------------------------------------------------------ 服务器时间 */
+
+  async function loadServerTime() {
+    try {
+      const d = await fetch('/api/time').then((r) => r.json());
+      const drift = Math.round((Date.now() - d.ts) / 1000);
+      let txt = `服务器时间：${d.server}（${d.weekday}，${d.tz}）`;
+      if (Math.abs(drift) > 120) {
+        txt += `　⚠ 与这台电脑相差 ${Math.abs(drift)} 秒，请检查电脑时钟`;
+      }
+      $('serverTime').textContent = txt;
+    } catch (e) {
+      $('serverTime').textContent = '服务器时间获取失败';
+    }
+  }
+
   /* ------------------------------------------------------------ 系统设置 */
 
   async function loadSystem() {
@@ -564,7 +581,7 @@
             <div class="who">${esc(a.name)} <span class="meta">${esc(a.username)}</span>${
             me && a.id === me.id ? '<span class="tag in">当前</span>' : ''
           }</div>
-            <div class="meta">${a.lastLogin ? '上次登录 ' + new Date(a.lastLogin).toLocaleString('zh-CN') : '尚未登录'}</div>
+            <div class="meta">${a.lastLogin ? '上次登录 ' + fmtTime(a.lastLogin) : '尚未登录'}</div>
           </div>
           ${me && a.id === me.id ? '' : '<button class="del">删除</button>'}
         </li>`
@@ -593,11 +610,32 @@
 
   const WEEK_CN = ['周日', '周一', '周二', '周三', '周四', '周五', '周六'];
 
+  /** 本地日期 YYYY-MM-DD（不能用 toISOString，那是 UTC，北京 0~8 点会差一天） */
+  function ymd(d) {
+    const p = (n) => String(n).padStart(2, '0');
+    const x = d || new Date();
+    return `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())}`;
+  }
+
+  /** 统一按北京时间显示，避免跟随电脑时区漂移 */
+  function fmtTime(iso) {
+    if (!iso) return '';
+    return new Date(iso).toLocaleString('zh-CN', {
+      timeZone: 'Asia/Shanghai',
+      year: 'numeric',
+      month: '2-digit',
+      day: '2-digit',
+      hour: '2-digit',
+      minute: '2-digit',
+      hour12: false,
+    });
+  }
+
   /** 前端算周期区间，仅用于展示与传参，实际统计仍在服务端 */
   function periodRange(period, dateStr) {
     const p = (n) => String(n).padStart(2, '0');
     const fmt = (x) => `${x.getFullYear()}-${p(x.getMonth() + 1)}-${p(x.getDate())}`;
-    const base = dateStr || new Date().toISOString().slice(0, 10);
+    const base = dateStr || ymd();
     const d = new Date(base + 'T00:00:00');
     if (period === 'week') {
       const wd = d.getDay();
@@ -934,7 +972,7 @@
   $('logoutBtn').addEventListener('click', () => doLogout(false));
 
   /* 记录 / 导出 */
-  const today = new Date().toISOString().slice(0, 10);
+  const today = ymd();
   $('r-date').value = today;
   $('lv-date').value = today;
 
