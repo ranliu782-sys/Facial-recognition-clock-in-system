@@ -34,6 +34,8 @@ const DEFAULT_CONFIG = {
   enforceWorkDays: true,
   // 请假 + 缺勤合计达到该次数，在管理端提示
   warnThreshold: 3,
+  // 已忽略的提醒：{ "2026-12": "签名" }，签名一致则不再提示，数据变化后自动重现
+  alertsDismissed: {},
   thresholds: {
     matchDistance: 0.58,
     identifyDistance: 0.52,
@@ -147,6 +149,7 @@ function publicFences() {
 }
 
 function publicConfig() {
+  const now = new Date();
   return {
     siteName: cfg.siteName,
     company: cfg.company,
@@ -155,6 +158,10 @@ function publicConfig() {
     fences: publicFences(),
     workDays: cfg.workDays,
     enforceWorkDays: cfg.enforceWorkDays,
+    // 工作日判断一律以服务器时间为准，避免客户端时钟/时区错误导致误判休息日
+    todayDate: todayStr(now),
+    todayWeekday: WEEKDAY_CN[now.getDay()],
+    todayWorkDay: isWorkDay(todayStr(now)),
   };
 }
 
@@ -307,6 +314,39 @@ app.use(
   })
 );
 app.use('/js/models', express.static(path.join(ROOT, 'public', 'js', 'models'), { maxAge: '30d' }));
+
+// 给首页脚本加基于文件修改时间的版本号，彻底避免微信/手机浏览器缓存旧的
+// geo.js / app.js 导致「GeoLocator is not defined」这类版本错配。
+// 每次部署文件变化 → 版本号变化 → 浏览器必然重新下载。
+function scriptVersion() {
+  const files = [
+    'public/js/geo.js',
+    'public/js/app.js',
+    'public/js/liveness.js',
+    'public/js/admin.js',
+    'public/css/style.css',
+  ];
+  let v = 0;
+  for (const f of files) {
+    try { v = Math.max(v, fs.statSync(path.join(ROOT, f)).mtimeMs); } catch (_) {}
+  }
+  return String(Math.floor(v));
+}
+const INDEX_HTML = path.join(ROOT, 'public', 'index.html');
+app.get('/', (req, res, next) => {
+  try {
+    let html = fs.readFileSync(INDEX_HTML, 'utf8');
+    const v = scriptVersion();
+    html = html.replace(
+      /(src|href)="(\/(?:js|css)\/[^"?]+?)(\.(?:js|css))"/g,
+      `$1="$2$3?v=${v}"`
+    );
+    res.set('Cache-Control', 'no-cache, no-store, must-revalidate');
+    res.type('html').send(html);
+  } catch (e) {
+    next(e);
+  }
+});
 app.use(express.static(path.join(ROOT, 'public'), { maxAge: 0, index: 'index.html' }));
 
 /** 取请求里的管理员会话：Authorization / 查询参数 / 旧口令 */
@@ -822,7 +862,8 @@ function computeAlerts(monthStr) {
     let absentDays = 0;
     const absentDates = [];
     for (const d of pastWorkDates) {
-      if (since && d < since) continue; // 入职建档之前不算
+      // 建档当天及之前不算缺勤：人员多为当天中午才录入，上午无法打卡
+      if (since && d <= since) continue;
       const k = `${e.empNo}|${d}`;
       if (leaveSet.has(k)) leaveDays++;
       else if (!punched.has(k)) {
@@ -844,11 +885,29 @@ function computeAlerts(monthStr) {
     }
   }
   rows.sort((a, b) => b.total - a.total);
-  return { month: start.slice(0, 7), threshold, count: rows.length, rows };
+  // 拆分请假/缺勤触发：让文案说清楚到底是谁请假、谁缺勤
+  const leaveCount = rows.filter((r) => r.leaveDays > 0).length;
+  const absentCount = rows.filter((r) => r.absentDays > 0).length;
+  const month = start.slice(0, 7);
+  // 签名：名单或次数一变就自动重新提示（忽略只对当前这一批数据有效）
+  const sig = rows.map((r) => `${r.empNo}:${r.leaveDays}:${r.absentDays}`).join('|');
+  const dismissed = (cfg.alertsDismissed || {})[month] === sig;
+  return { month, threshold, count: rows.length, leaveCount, absentCount, sig, dismissed, rows };
 }
 
 app.get('/api/admin/alerts', requireAdmin, (req, res) => {
   res.json(computeAlerts(req.query.month));
+});
+
+/** 忽略当前提醒（记住签名，数据变化后自动重现） */
+app.post('/api/admin/alerts/dismiss', requireAdmin, (req, res) => {
+  const month = String((req.body || {}).month || '').slice(0, 7);
+  const sig = String((req.body || {}).sig || '');
+  if (!/^\d{4}-\d{2}$/.test(month)) return res.status(400).json({ ok: false, error: '月份无效' });
+  if (!cfg.alertsDismissed || typeof cfg.alertsDismissed !== 'object') cfg.alertsDismissed = {};
+  cfg.alertsDismissed[month] = sig;
+  saveConfig();
+  res.json({ ok: true });
 });
 
 /* ------------------------------------------------------------- 导出 */

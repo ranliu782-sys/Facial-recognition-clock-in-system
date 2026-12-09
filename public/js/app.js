@@ -2,6 +2,21 @@
 (function () {
   'use strict';
 
+  // 自愈：若 geo.js 未加载（旧缓存页面导致 GeoLocator 缺失），自动强制刷新一次。
+  // 用会话标记避免死循环；只刷新一次，之后仍缺失则给出明确提示。
+  if (typeof window.GeoLocator === 'undefined') {
+    try {
+      if (!sessionStorage.getItem('geoSelfHeal')) {
+        sessionStorage.setItem('geoSelfHeal', '1');
+        location.reload(true);
+        return;
+      }
+    } catch (_) {}
+    const tip = document.getElementById('geoText');
+    if (tip) tip.textContent = '页面版本过旧，请关闭本页后重新打开，或清除浏览器缓存';
+    return;
+  }
+
   const $ = (id) => document.getElementById(id);
   const views = {
     idle: $('viewIdle'),
@@ -44,44 +59,143 @@
     $('geoText').textContent = text;
   }
 
-  async function locate() {
-    $('geoRetry').hidden = true;
-    geoResult = null;
-    geoLine('', '正在获取实时定位…');
-    try {
-      const pos = await GeoLocator.acquire({
-        want: 4,
-        maxWaitMs: 16000,
-        maxAccuracy: cfg.maxAccuracy,
-        onUpdate: (s, n) => {
-          geoLine('', `定位中… 精度 ±${Math.round(s.accuracy)} 米（已采 ${n} 次）`);
-        },
-      });
-      geoResult = pos;
-
-      const r = await fetch('/api/geo/check', {
+  // fetch 单次请求（带超时）
+  function fetchJson(url, payload, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const timer = setTimeout(() => {
+        if (!done) { done = true; reject(new Error('请求超时')); }
+      }, timeoutMs || 12000);
+      const p = typeof AbortController !== 'undefined' ? new AbortController() : null;
+      fetch(url, {
         method: 'POST',
         headers: { 'Content-Type': 'application/json' },
-        body: JSON.stringify({ geo: pos }),
-      }).then((x) => x.json());
+        body: JSON.stringify(payload),
+        signal: p ? p.signal : undefined,
+      }).then((res) => {
+        if (!res.ok) throw new Error('服务器返回 HTTP ' + res.status);
+        return res.json();
+      }).then((data) => {
+        if (!done) { done = true; clearTimeout(timer); resolve(data); }
+      }).catch((e) => {
+        if (!done) { done = true; clearTimeout(timer); reject(e); }
+      });
+    });
+  }
 
-      if (r.distance == null) {
-        geoBlocked = true;
-        geoLine('bad', '管理员尚未设置打卡地址，请联系管理员');
-      } else if (r.ok) {
-        geoBlocked = false;
-        geoLine('ok', `已进入「${r.fence || '打卡点'}」范围（距中心 ${fmtDist(r.distance)}，精度 ±${pos.accuracy} 米）`);
-      } else {
-        geoBlocked = false;
-        const fence = r.checks.find((c) => c.key === 'geo_fence');
-        geoLine('bad', fence ? fence.detail : '定位校验未通过');
+  // XHR 兜底：部分微信/QQ 内置浏览器的 fetch 偶发 "Failed to fetch"，XHR 仍可用
+  function xhrJson(url, payload, timeoutMs) {
+    return new Promise((resolve, reject) => {
+      let done = false;
+      const finish = (err, data) => {
+        if (done) return;
+        done = true;
+        err ? reject(err) : resolve(data);
+      };
+      try {
+        const xhr = new XMLHttpRequest();
+        xhr.open('POST', url, true);
+        xhr.setRequestHeader('Content-Type', 'application/json');
+        xhr.timeout = timeoutMs || 12000;
+        xhr.onload = () => {
+          if (xhr.status >= 200 && xhr.status < 300) {
+            try { finish(null, JSON.parse(xhr.responseText)); }
+            catch (_) { finish(new Error('服务器响应格式错误')); }
+          } else finish(new Error('服务器返回 HTTP ' + xhr.status));
+        };
+        xhr.onerror = () => finish(new Error('Failed to fetch'));
+        xhr.ontimeout = () => finish(new Error('请求超时'));
+        xhr.send(JSON.stringify(payload));
+      } catch (_) {
+        finish(new Error('Failed to fetch'));
       }
-      refreshStartBtn();
+    });
+  }
+
+  // 带重试的 JSON POST：每轮先 fetch，失败立刻用 XHR 兜底；共重试多轮。
+  async function postJson(url, payload, tries) {
+    const n = tries || 3;
+    let last;
+    for (let i = 0; i < n; i++) {
+      try {
+        return await fetchJson(url, payload, 12000);
+      } catch (e1) {
+        last = e1;
+        try {
+          return await xhrJson(url, payload, 12000);
+        } catch (e2) {
+          last = e2;
+          if (i < n - 1) await new Promise((r) => setTimeout(r, 500 * (i + 1)));
+        }
+      }
+    }
+    throw last;
+  }
+
+  function geoErrText(e) {
+    const m = String((e && e.message) || e || '');
+    if (/failed to fetch|networkerror|network|load failed/i.test(m)) return '网络连接失败，请检查网络（可切换 WiFi / 流量）后重试';
+    if (/abort|timeout|超时/i.test(m)) return '请求超时，请检查网络后重试';
+    if (/permission|denied|权限/i.test(m)) return '定位权限被拒绝，请在浏览器设置中允许本站获取位置';
+    return m || '定位失败，请重试';
+  }
+
+  async function locate(autoRetry) {
+    $('geoRetry').hidden = true;
+    geoResult = null;
+    geoBlocked = false;
+    geoLine('', '正在获取实时定位…');
+
+    // 第一步：采集定位。失败时自动重试一次（GPS 冷启动 / 信号闪烁很常见）
+    let pos;
+    try {
+      pos = await GeoLocator.acquire({
+        want: 5,
+        maxWaitMs: 30000,
+        maxAccuracy: cfg.maxAccuracy,
+        hints: cfg.fences,
+        onUpdate: (s, n) => {
+          geoLine('', `定位中… 精度 ±${Math.round(s.accuracy)} 米（已采 ${n} 次，取最稳定的一组）`);
+        },
+      });
     } catch (e) {
-      geoLine('bad', e.message || '定位失败');
+      if (!autoRetry) {
+        geoLine('', '定位未成功，正在自动重试一次…');
+        return locate(true);
+      }
+      geoLine('bad', geoErrText(e));
       $('geoRetry').hidden = false;
       refreshStartBtn();
+      return;
     }
+    geoResult = pos; // 定位已拿到，即使后续校验请求失败也保留
+
+    // 第二步：提交服务端校验。与定位采集分离，单独重试，不重复采集定位
+    geoLine('', '正在校验定位…');
+    let r;
+    try {
+      r = await postJson('/api/geo/check', { geo: pos }, 3);
+    } catch (e) {
+      geoBlocked = true;
+      geoLine('bad', geoErrText(e) + '（定位已获取，请点重试）');
+      $('geoRetry').hidden = false;
+      refreshStartBtn();
+      return;
+    }
+
+    if (r.distance == null) {
+      geoBlocked = true;
+      geoLine('bad', '管理员尚未设置打卡地址，请联系管理员');
+    } else if (r.ok) {
+      geoBlocked = false;
+      const stable = pos.clusterSize > 1 ? `，已采 ${pos.clusterSize} 点取稳` : '';
+      geoLine('ok', `已进入「${r.fence || '打卡点'}」范围（距中心 ${fmtDist(r.distance)}，精度 ±${Math.round(pos.accuracy)} 米${stable}）`);
+    } else {
+      geoBlocked = false;
+      const fence = (r.checks || []).find((c) => c.key === 'geo_fence');
+      geoLine('bad', fence ? fence.detail : '定位校验未通过');
+    }
+    refreshStartBtn();
   }
 
   function fmtDist(m) {
@@ -108,18 +222,22 @@
     return cfg && Array.isArray(cfg.workDays) && cfg.workDays.length ? cfg.workDays : [1, 2, 3, 4];
   }
 
-  /** 今天不是上班日就显示休息提示，并禁用打卡 */
+  /** 今天不是上班日就显示休息提示，并禁用打卡
+   *  工作日一律以服务器返回的 todayWorkDay 为准；客户端时钟/时区可能不准，
+   *  不能用 new Date().getDay() 判断（否则电脑时间错了会把工作日误判成休息日）。
+   *  仅在服务器未提供该字段时才回退到本地判断，兼容旧服务端。 */
   function checkWorkDay() {
-    const wd = new Date().getDay();
-    if (cfg && cfg.enforceWorkDays && !workDaysList().includes(wd)) {
-      restDay = true;
-      $('restBanner').hidden = false;
-      $('restTitle').textContent = `今天是${WEEK_CN[wd]}，休息日`;
-      $('restSub').textContent = '无需打卡，好好休息';
-      $('geoLine').hidden = true;
-      return true;
-    }
-    return false;
+    if (!cfg || !cfg.enforceWorkDays) return false;
+    const serverSays = typeof cfg.todayWorkDay === 'boolean';
+    const isWork = serverSays ? cfg.todayWorkDay : workDaysList().includes(new Date().getDay());
+    if (isWork) return false;
+    const label = serverSays && cfg.todayWeekday ? cfg.todayWeekday : WEEK_CN[new Date().getDay()];
+    restDay = true;
+    $('restBanner').hidden = false;
+    $('restTitle').textContent = `今天是${label}，休息日`;
+    $('restSub').textContent = '无需打卡，好好休息';
+    $('geoLine').hidden = true;
+    return true;
   }
 
   function workdaysInRange(a, b) {
@@ -402,7 +520,7 @@
     const meta = [];
     if (r.time) meta.push(`<div><b>${r.time.slice(0, 5)}</b><span>打卡时间</span></div>`);
     if (r.distance != null) meta.push(`<div><b>${fmtDist(r.distance)}</b><span>距打卡点</span></div>`);
-    if (geoResult) meta.push(`<div><b>±${geoResult.accuracy}<span style="font-size:11px">米</span></b><span>定位精度</span></div>`);
+    if (geoResult) meta.push(`<div><b>±${Math.round(geoResult.accuracy)}<span style="font-size:11px">米</span></b><span>定位精度</span></div>`);
     $('resultMeta').innerHTML = meta.join('');
 
     const list = $('checkList');

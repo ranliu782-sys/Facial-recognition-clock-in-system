@@ -227,6 +227,7 @@ html, body {
 .foot a:hover { color: var(--primary); background: var(--primary-soft); }
 
 /* ---------- 休息日提示 ---------- */
+.rest-banner[hidden] { display: none; }
 .rest-banner {
   display: flex;
   flex-direction: column;

@@ -153,6 +153,31 @@
   gap: 10px;
 }
 .alert-list li b { font-weight: 600; }
+.alert-dates { color: #b91c1c; opacity: .75; font-size: 11.5px; margin-left: 6px; }
+.alert-foot {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  margin-top: 9px;
+  padding-top: 8px;
+  border-top: 1px solid #fecaca;
+  font-size: 11.5px;
+  color: #b91c1c;
+  opacity: .8;
+}
+.alert-dismiss {
+  background: #fff;
+  border: 1px solid #fecaca;
+  color: #991b1b;
+  border-radius: 8px;
+  padding: 4px 12px;
+  font-size: 12px;
+  cursor: pointer;
+  white-space: nowrap;
+}
+.alert-dismiss:hover { background: #fee2e2; }
+.alert-box[hidden] { display: none; }
 
 /* ---------------- 上班日选择 ---------------- */
 .weekday-picker {

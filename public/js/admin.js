@@ -755,20 +755,32 @@
 
   /* ------------------------------------------------------------ 异常提醒 */
 
+  let alertSig = '';
+  let alertMonth = '';
   async function loadAlerts() {
     try {
       const d = await api('/api/admin/alerts');
-      if (!d.count) {
+      if (!d.count || d.dismissed) {
         $('alertBox').hidden = true;
         return;
       }
       $('alertBox').hidden = false;
-      $('alertTitle').textContent = `${d.month} 月有 ${d.count} 人请假 / 缺勤合计达到 ${d.threshold} 次`;
+      alertSig = d.sig || '';
+      alertMonth = d.month || '';
+      const parts = [];
+      if (d.leaveCount) parts.push(`${d.leaveCount} 人请假`);
+      if (d.absentCount) parts.push(`${d.absentCount} 人缺勤`);
+      $('alertTitle').textContent = `${d.month} 月 ${parts.join('、')}达到 ${d.threshold} 天，请关注`;
       $('alertList').innerHTML = d.rows
-        .map(
-          (r) =>
-            `<li><b>${esc(r.name)}（${esc(r.empNo)}）</b><span>请假 ${r.leaveDays} · 缺勤 ${r.absentDays}</span></li>`
-        )
+        .map((r) => {
+          const tags = [];
+          if (r.leaveDays) tags.push(`请假 ${r.leaveDays} 天`);
+          if (r.absentDays) tags.push(`缺勤 ${r.absentDays} 天`);
+          const dates = r.absentDays && r.absentDates && r.absentDates.length
+            ? `<span class="alert-dates">${esc(r.absentDates.join('、'))}</span>`
+            : '';
+          return `<li><b>${esc(r.name)}（${esc(r.empNo)}）</b><span>${tags.join(' · ')}${dates}</span></li>`;
+        })
         .join('');
     } catch (e) {
       /* 提醒失败不影响主流程 */
@@ -780,6 +792,18 @@
   $('lgBtn').addEventListener('click', doLogin);
   $('lgPass').addEventListener('keydown', (e) => e.key === 'Enter' && doLogin());
   $('npBtn').addEventListener('click', submitNewPassword);
+  $('alertDismiss').addEventListener('click', async () => {
+    try {
+      await api('/api/admin/alerts/dismiss', {
+        method: 'POST',
+        body: { month: alertMonth, sig: alertSig },
+      });
+      $('alertBox').hidden = true;
+      toast('已忽略，数据变化后会重新提醒');
+    } catch (e) {
+      toast(e.message);
+    }
+  });
 
   document.querySelectorAll('.tab').forEach((btn) => {
     btn.addEventListener('click', () => {
